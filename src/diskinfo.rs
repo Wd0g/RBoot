@@ -335,8 +335,9 @@ mod tests {
     #[ignore]
     fn live_guard_files() {
         use crate::unattend::{UnattendConfig, guard_script};
-        let s = system_disk().expect("system disk");
-        let mut c = UnattendConfig::new(true, s.disk.number, s.layout.disk_id.clone());
+        // 允许用环境变量指定（非管理员环境下 system_disk() 读不到磁盘信息）
+        let id = std::env::var("RBOOT_TEST_DISKID").unwrap_or_else(|_| system_disk().expect("system disk").layout.disk_id);
+        let mut c = UnattendConfig::new(true, 0, id);
         c.pe_reboot_cmd = "echo WOULD-REBOOT".into();
         c.pe_hold = false;
         c.pe_strict_env = false;

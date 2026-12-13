@@ -710,16 +710,23 @@ pub fn guard_script(cfg: &UnattendConfig) -> String {
     p(&format!("set RB_ID={}", cfg.disk_id.trim()));
     p(&format!("set RB_FW={fw}"));
     p("set RB_HERE=%~dp0");
+    // 全部过程写入 U 盘上的 guard.log，失败后回到原系统即可查看原因
+    p("set RB_LOG=%RB_HERE%guard.log");
     p("set RB_T=%TEMP%");
     p("if \"%RB_T%\"==\"\" set RB_T=X:\\Windows\\Temp");
     p("if not exist \"%RB_T%\\\" mkdir \"%RB_T%\" >nul 2>&1");
     p("if not exist \"%RB_T%\\\" set RB_T=X:\\");
+    p(">> \"%RB_LOG%\" echo ==== RBoot guard %date% %time% ====");
+    p(">> \"%RB_LOG%\" echo expect disk=%RB_NO% id=%RB_ID% firmware=%RB_FW% here=%RB_HERE% temp=%RB_T%");
     p("rem --- 0. one-shot token: this USB must be armed and not yet used");
     p(&format!("if not exist \"%RB_HERE%{ARMED_FLAG}\" goto :stale"));
     if cfg.pe_strict_env {
         p("rem --- 1. boot mode of this WinPE must match the partition layout in the answer file (1=BIOS, 2=UEFI)");
+        p("rem     PEFirmwareType is only populated after `wpeutil UpdateBootInfo` (Microsoft documented procedure)");
+        p("wpeutil UpdateBootInfo >nul 2>&1");
         p("set RB_PEFW=");
         p("for /f \"tokens=3\" %%a in ('reg query HKLM\\System\\CurrentControlSet\\Control /v PEFirmwareType 2^>nul ^| findstr /i PEFirmwareType') do set RB_PEFW=%%a");
+        p(">> \"%RB_LOG%\" echo PEFirmwareType=%RB_PEFW%");
         p("if not \"%RB_PEFW%\"==\"0x%RB_FW%\" goto :fwbad");
     }
     p("rem --- 2. Disk ID of the disk with this number must equal the ID recorded when the USB was prepared");
@@ -728,6 +735,7 @@ pub fn guard_script(cfg: &UnattendConfig) -> String {
     p(">> \"%RB_T%\\rb_a.txt\" echo uniqueid disk");
     p("diskpart /s \"%RB_T%\\rb_a.txt\" > \"%RB_T%\\rb_a.out\" 2>&1");
     p("if not exist \"%RB_T%\\rb_a.out\" goto :bad");
+    p("type \"%RB_T%\\rb_a.out\" >> \"%RB_LOG%\"");
     p("findstr /i /c:\"%RB_ID%\" \"%RB_T%\\rb_a.out\" >nul || goto :bad");
     p("rem --- 3. it must not be a USB disk (never wipe the installer stick itself)");
     p("del \"%RB_T%\\rb_b.out\" >nul 2>&1");
@@ -735,24 +743,31 @@ pub fn guard_script(cfg: &UnattendConfig) -> String {
     p(">> \"%RB_T%\\rb_b.txt\" echo detail disk");
     p("diskpart /s \"%RB_T%\\rb_b.txt\" > \"%RB_T%\\rb_b.out\" 2>&1");
     p("if not exist \"%RB_T%\\rb_b.out\" goto :bad");
+    p("type \"%RB_T%\\rb_b.out\" >> \"%RB_LOG%\"");
     p("findstr /r /c:\": *USB *$\" \"%RB_T%\\rb_b.out\" >nul && goto :bad");
+    p(">> \"%RB_LOG%\" echo all checks passed");
     if cfg.pe_strict_env {
         p("rem --- all checks passed: visible countdown (power off to abort), then consume the one-shot token");
         p("start \"RBoot\" /wait cmd /c \"echo. & echo   RBoot: Disk %RB_NO% will be ERASED and Windows reinstalled. & echo   To ABORT, power off the PC now. Continuing in 10 seconds... & ping -n 11 127.0.0.1 >nul\"");
     }
     p(&format!("ren \"%RB_HERE%{ARMED_FLAG}\" {FIRED_FLAG} >nul 2>&1"));
     p(&format!("if exist \"%RB_HERE%{ARMED_FLAG}\" goto :bad"));
+    p(">> \"%RB_LOG%\" echo token consumed, handing over to Setup");
     p("exit /b 0");
     p(":stale");
     p("set \"RB_MSG=This reinstall USB is not armed or was already used. Run RBoot again to prepare it.\"");
     p("goto :halt");
     p(":fwbad");
-    p("set \"RB_MSG=The boot mode of this WinPE does not match the layout prepared by RBoot.\"");
+    p("set \"RB_MSG=Could not confirm the boot mode of this WinPE (found '%RB_PEFW%', expected 0x%RB_FW%).\"");
     p("goto :halt");
     p(":bad");
-    p("set \"RB_MSG=Disk %RB_NO% is not the disk selected when this USB was prepared.\"");
+    p("set \"RB_MSG=Disk %RB_NO% is not the disk selected when this USB was prepared (or is a USB disk).\"");
     p(":halt");
-    p("start \"RBoot\" /wait cmd /c \"echo. & echo   RBoot SAFETY STOP & echo. & echo   !RB_MSG! & echo   NOTHING was changed. The PC powers off in 15 seconds. & ping -n 16 127.0.0.1 >nul\"");
+    p(">> \"%RB_LOG%\" echo STOP: !RB_MSG!");
+    p("rem --- diagnostics for the log: what disks does this WinPE see?");
+    p("> \"%RB_T%\\rb_l.txt\" echo list disk");
+    p("diskpart /s \"%RB_T%\\rb_l.txt\" >> \"%RB_LOG%\" 2>&1");
+    p("start \"RBoot\" /wait cmd /c \"echo. & echo   RBoot SAFETY STOP & echo. & echo   !RB_MSG! & echo. & echo   NOTHING was changed. Details: %RB_LOG% & echo   The PC powers off in 60 seconds. & ping -n 61 127.0.0.1 >nul\"");
     p(&cfg.pe_reboot_cmd);
     if cfg.pe_hold {
         // 停止命令即使没有立刻生效，这里也不返回：RunSynchronous 一直阻塞，Setup 就无法继续到磁盘配置
@@ -986,6 +1001,8 @@ mod tests {
         assert!(s.contains("goto :bad"));
         assert!(s.contains("wpeutil shutdown"));
         assert!(s.contains("armed.flag") && s.contains("fired.flag") && s.contains("PEFirmwareType"));
+        assert!(s.contains("wpeutil UpdateBootInfo"), "PEFirmwareType needs UpdateBootInfo first");
+        assert!(s.contains("guard.log"), "guard must leave a log on the USB");
         assert!(s.contains("set RB_FW=2"), "uefi layout expects PE firmware type 2");
         assert!(s.contains(":hold") && s.contains("goto :hold"), "must block after reboot command");
         let mut c2 = cfg();
