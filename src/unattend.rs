@@ -692,14 +692,16 @@ pub const FIRED_FLAG: &str = "fired.flag";
 
 /// WinPE 阶段的磁盘身份守卫脚本（CRLF，纯 ASCII，避免 PE 代码页乱码）。
 ///
+/// **只使用 cmd 内置命令以及 WinPE 一定带有的 reg / diskpart / wpeutil / ping。** 安装用 WinPE（boot.wim 第 2 个映像）
+/// 里没有 `findstr.exe`（实机日志证实），所以所有文本匹配都用 `for /f` + 子串替换完成。
+///
 /// 放行清盘必须同时满足（任何一项不满足都 fail-closed：显示原因 → 关机 → 原地等待，绝不返回给 Setup）：
 /// 0. U 盘上存在 `armed.flag`（一次性令牌）。放行前把它改名为 `fired.flag`，改名失败也视为不安全——
-///    因此同一块 U 盘不会被反复引导反复清盘（首次重启后若仍从 U 盘启动，守卫会拒绝）。
-/// 1. 本次 WinPE 的固件模式（PEFirmwareType）与应答文件里的分区布局（UEFI→GPT / BIOS→MBR）一致，
-///    否则 Setup 会在清盘之后才因布局不符而失败。
+///    因此同一块 U 盘不会被反复引导反复清盘。
+/// 1. 本次 WinPE 的固件模式与应答文件里的分区布局一致（读不到时只记警告：它只防“装不上”，不防数据丢失）。
 /// 2. 指定编号磁盘的 Disk ID 等于制作时记录的值（WinPE 里磁盘编号可能与旧系统不同）。
 /// 3. 该磁盘不是 USB 设备。
-/// 通过后给出 10 秒可见倒计时，期间关机即可中止（令牌尚未消耗）。
+/// 通过后给出 10 秒可见倒计时，期间关机即可中止（令牌尚未消耗）。每一步都写入 U 盘上的 guard.log。
 pub fn guard_script(cfg: &UnattendConfig) -> String {
     let fw = if cfg.uefi { 2 } else { 1 };
     let mut l: Vec<String> = Vec::new();
@@ -710,7 +712,6 @@ pub fn guard_script(cfg: &UnattendConfig) -> String {
     p(&format!("set RB_ID={}", cfg.disk_id.trim()));
     p(&format!("set RB_FW={fw}"));
     p("set RB_HERE=%~dp0");
-    // 全部过程写入 U 盘上的 guard.log，失败后回到原系统即可查看原因
     p("set RB_LOG=%RB_HERE%guard.log");
     p("set RB_T=%TEMP%");
     p("if \"%RB_T%\"==\"\" set RB_T=X:\\Windows\\Temp");
@@ -721,9 +722,7 @@ pub fn guard_script(cfg: &UnattendConfig) -> String {
     p("rem --- 0. one-shot token: this USB must be armed and not yet used");
     p(&format!("if not exist \"%RB_HERE%{ARMED_FLAG}\" goto :stale"));
     if cfg.pe_strict_env {
-        p("rem --- 1. boot mode of this WinPE vs the partition layout in the answer file (1=BIOS, 2=UEFI).");
-        p("rem     Only a KNOWN mismatch stops the run. If the mode cannot be read, continue: this check only protects against");
-        p("rem     a failed install, not against data loss (the disk-identity checks below are what protect data).");
+        p("rem --- 1. boot mode vs layout (1=BIOS, 2=UEFI). Only a KNOWN mismatch stops the run.");
         p("wpeutil UpdateBootInfo > \"%RB_T%\\rb_w.out\" 2>&1");
         p("type \"%RB_T%\\rb_w.out\" >> \"%RB_LOG%\"");
         p("set RB_PEFW=");
@@ -740,7 +739,13 @@ pub fn guard_script(cfg: &UnattendConfig) -> String {
     p("diskpart /s \"%RB_T%\\rb_a.txt\" > \"%RB_T%\\rb_a.out\" 2>&1");
     p("if not exist \"%RB_T%\\rb_a.out\" goto :bad");
     p("type \"%RB_T%\\rb_a.out\" >> \"%RB_LOG%\"");
-    p("findstr /i /c:\"%RB_ID%\" \"%RB_T%\\rb_a.out\" >nul || goto :bad");
+    p("set RB_IDOK=0");
+    p("for /f \"usebackq delims=\" %%L in (\"%RB_T%\\rb_a.out\") do (");
+    p("  set \"RB_LINE=%%L\"");
+    p("  if not \"!RB_LINE:%RB_ID%=!\"==\"!RB_LINE!\" set RB_IDOK=1");
+    p(")");
+    p(">> \"%RB_LOG%\" echo disk id match=%RB_IDOK%");
+    p("if not \"%RB_IDOK%\"==\"1\" goto :bad");
     p("rem --- 3. it must not be a USB disk (never wipe the installer stick itself)");
     p("del \"%RB_T%\\rb_b.out\" >nul 2>&1");
     p("> \"%RB_T%\\rb_b.txt\" echo select disk %RB_NO%");
@@ -748,11 +753,28 @@ pub fn guard_script(cfg: &UnattendConfig) -> String {
     p("diskpart /s \"%RB_T%\\rb_b.txt\" > \"%RB_T%\\rb_b.out\" 2>&1");
     p("if not exist \"%RB_T%\\rb_b.out\" goto :bad");
     p("type \"%RB_T%\\rb_b.out\" >> \"%RB_LOG%\"");
-    p("findstr /r /c:\": *USB *$\" \"%RB_T%\\rb_b.out\" >nul && goto :bad");
+    p("set RB_ISUSB=0");
+    p("set RB_TYPEFOUND=0");
+    p("for /f \"usebackq tokens=1,* delims=:\" %%a in (\"%RB_T%\\rb_b.out\") do (");
+    p("  set \"RB_V=%%b\"");
+    p("  if not \"!RB_V!\"==\"\" (");
+    p("    set \"RB_V=!RB_V: =!\"");
+    p("    if /i \"!RB_V!\"==\"USB\" set RB_ISUSB=1");
+    p("    if /i \"!RB_V!\"==\"NVMe\" set RB_TYPEFOUND=1");
+    p("    if /i \"!RB_V!\"==\"SATA\" set RB_TYPEFOUND=1");
+    p("    if /i \"!RB_V!\"==\"SAS\" set RB_TYPEFOUND=1");
+    p("    if /i \"!RB_V!\"==\"RAID\" set RB_TYPEFOUND=1");
+    p("    if /i \"!RB_V!\"==\"ATA\" set RB_TYPEFOUND=1");
+    p("    if /i \"!RB_V!\"==\"SCSI\" set RB_TYPEFOUND=1");
+    p("  )");
+    p(")");
+    p(">> \"%RB_LOG%\" echo is usb=%RB_ISUSB% known internal bus=%RB_TYPEFOUND%");
+    p("if \"%RB_ISUSB%\"==\"1\" goto :bad");
     p(">> \"%RB_LOG%\" echo all checks passed");
     if cfg.pe_strict_env {
         p("rem --- all checks passed: visible countdown (power off to abort), then consume the one-shot token");
         p("start \"RBoot\" /wait cmd /c \"echo. & echo   RBoot: Disk %RB_NO% will be ERASED and Windows reinstalled. & echo   To ABORT, power off the PC now. Continuing in 10 seconds... & ping -n 11 127.0.0.1 >nul\"");
+        p("call :sleep 10");
     }
     p(&format!("ren \"%RB_HERE%{ARMED_FLAG}\" {FIRED_FLAG} >nul 2>&1"));
     p(&format!("if exist \"%RB_HERE%{ARMED_FLAG}\" goto :bad"));
@@ -762,24 +784,30 @@ pub fn guard_script(cfg: &UnattendConfig) -> String {
     p("set \"RB_MSG=This reinstall USB is not armed or was already used. Run RBoot again to prepare it.\"");
     p("goto :halt");
     p(":fwbad");
-    p("set \"RB_MSG=Could not confirm the boot mode of this WinPE (found '%RB_PEFW%', expected 0x%RB_FW%).\"");
+    p("set \"RB_MSG=The boot mode of this WinPE (%RB_PEFW%) does not match the layout prepared by RBoot (0x%RB_FW%).\"");
     p("goto :halt");
     p(":bad");
     p("set \"RB_MSG=Disk %RB_NO% is not the disk selected when this USB was prepared (or is a USB disk).\"");
     p(":halt");
     p(">> \"%RB_LOG%\" echo STOP: !RB_MSG!");
-    p("rem --- diagnostics for the log: what disks does this WinPE see?");
     p("> \"%RB_T%\\rb_l.txt\" echo list disk");
     p("diskpart /s \"%RB_T%\\rb_l.txt\" >> \"%RB_LOG%\" 2>&1");
     p("start \"RBoot\" /wait cmd /c \"echo. & echo   RBoot SAFETY STOP & echo. & echo   !RB_MSG! & echo. & echo   NOTHING was changed. Details: %RB_LOG% & echo   The PC powers off in 60 seconds. & ping -n 61 127.0.0.1 >nul\"");
+    p("call :sleep 60");
     p(&cfg.pe_reboot_cmd);
     if cfg.pe_hold {
         // 停止命令即使没有立刻生效，这里也不返回：RunSynchronous 一直阻塞，Setup 就无法继续到磁盘配置
         p(":hold");
-        p("ping -n 31 127.0.0.1 >nul");
+        p("call :sleep 30");
         p("goto :hold");
     }
     p("exit /b 1");
+    p("rem --- sleep N seconds; falls back to a busy loop if ping.exe is unavailable");
+    p(":sleep");
+    p("set /a RB_N=%1+1");
+    p("ping -n %RB_N% 127.0.0.1 >nul 2>&1");
+    p("if errorlevel 1 for /l %%i in (1,1,%RB_N%00000) do rem");
+    p("goto :eof");
     l.join("\r\n") + "\r\n"
 }
 #[cfg(test)]
@@ -1006,6 +1034,7 @@ mod tests {
         assert!(s.contains("wpeutil shutdown"));
         assert!(s.contains("armed.flag") && s.contains("fired.flag") && s.contains("PEFirmwareType"));
         assert!(s.contains("wpeutil UpdateBootInfo"), "PEFirmwareType needs UpdateBootInfo first");
+        assert!(!s.to_ascii_lowercase().contains("findstr"), "findstr.exe does not exist in the Setup WinPE");
         assert!(s.contains("guard.log"), "guard must leave a log on the USB");
         assert!(s.contains("set RB_FW=2"), "uefi layout expects PE firmware type 2");
         assert!(s.contains(":hold") && s.contains("goto :hold"), "must block after reboot command");
