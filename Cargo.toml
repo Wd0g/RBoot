@@ -1,0 +1,57 @@
+[package]
+name = "rboot"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "RBoot - 轻量级单文件 Windows 启动盘制作工具"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+gpui = { package = "gpui-unofficial", version = "=1.14.2" }
+gpui_platform = { package = "gpui-platform-gpui-unofficial", version = "=1.14.2", features = ["font-kit"] }
+gpuikit = "=0.9.0"
+
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_Storage_Vhd",
+    "Win32_System_IO",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Ioctl",
+    "Win32_System_Registry",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_System_Shutdown",
+    "Win32_System_SystemInformation",
+    "Win32_System_WindowsProgramming",
+    "Win32_System_Time",
+    "Win32_Globalization",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+ureq = { version = "2", default-features = false, features = ["native-tls"] }
+native-tls = "0.2"
+serde_json = "1"
+sha2 = "0.10"
+
+# 仅用于由 assets/logo.svg 生成图标：cargo run --example make_icon --features icongen
+resvg = { version = "0.46", optional = true }
+
+[features]
+icongen = ["dep:resvg"]
+
+[[example]]
+name = "make_icon"
+required-features = ["icongen"]
+
+[build-dependencies]
+embed-resource = "3"
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "unwind"

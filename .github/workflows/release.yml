@@ -1,0 +1,90 @@
+name: Release
+
+# 推送形如 v0.1.0 的标签即构建并发布 GitHub Release；也可手动触发（仅产出构建产物，不发布）。
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release:
+    name: Build & publish (Windows x64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      # gpui 的着色器需要 fxc.exe（随 Windows SDK 提供）；显式定位，避免 `where.exe` 多行输出导致路径错误
+      - name: Locate fxc.exe
+        shell: pwsh
+        run: |
+          $f = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Recurse -Filter fxc.exe -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match '\\x64\\' } | Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $f) { throw "fxc.exe not found in the Windows SDK" }
+          Write-Host "fxc: $($f.FullName)"
+          "GPUI_FXC_PATH=$($f.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Build (release)
+        run: cargo build --release --locked
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { "dev-$($env:GITHUB_SHA.Substring(0,7))" }
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/rboot.exe dist/rboot.exe
+
+          # 校验：必须是带管理员清单与图标 / 版本信息的单文件 exe
+          $vi = (Get-Item dist/rboot.exe).VersionInfo
+          if ($vi.ProductName -ne 'RBoot') { throw "version resource missing (ProductName='$($vi.ProductName)')" }
+          $size = (Get-Item dist/rboot.exe).Length
+          Write-Host ("rboot.exe {0:N1} MB" -f ($size / 1MB))
+
+          $zip = "RBoot-$tag-windows-x64.zip"
+          Compress-Archive -Path dist/rboot.exe, README.md -DestinationPath "dist/$zip" -Force
+
+          # SHA-256 校验文件（exe 与 zip）
+          $lines = @()
+          foreach ($f in 'rboot.exe', $zip) {
+            $h = (Get-FileHash "dist/$f" -Algorithm SHA256).Hash.ToLower()
+            $lines += "$h  $f"
+          }
+          $lines | Set-Content dist/SHA256SUMS.txt -Encoding ascii
+          Get-Content dist/SHA256SUMS.txt
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: RBoot-windows-x64
+          path: |
+            dist/rboot.exe
+            dist/*.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/rboot.exe
+            dist/*.zip
+            dist/SHA256SUMS.txt
+          generate_release_notes: true
+          body: |
+            ## RBoot ${{ github.ref_name }}
+
+            单文件 Windows 工具：制作启动盘 / 一键全盘重装 / 磁盘格式化。
+
+            - 下载 `rboot.exe`，双击运行（会请求管理员权限）。
+            - 校验：对照 `SHA256SUMS.txt`。
+            - **一键重装会清空整块系统盘，请先备份数据。** 详见 README。

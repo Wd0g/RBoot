@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-test:
+    name: Build & test (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      # gpui 的着色器需要 fxc.exe（随 Windows SDK 提供）；显式定位，避免 `where.exe` 多行输出导致路径错误
+      - name: Locate fxc.exe
+        shell: pwsh
+        run: |
+          $f = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Recurse -Filter fxc.exe -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match '\\x64\\' } | Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $f) { throw "fxc.exe not found in the Windows SDK" }
+          Write-Host "fxc: $($f.FullName)"
+          "GPUI_FXC_PATH=$($f.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      # 仅运行不触碰硬件的单元测试（带 #[ignore] 的磁盘 / 联网自测不会在 CI 运行）
+      - name: Test
+        run: cargo test --locked
+
+      - name: Build (release)
+        run: cargo build --release --locked

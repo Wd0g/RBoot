@@ -1,0 +1,33 @@
+﻿#pragma code_page(65001)
+
+// 程序图标（资源 ID 1：gpui 创建窗口时会按此 ID 加载窗口 / 任务栏图标）
+1 ICON "rboot.ico"
+
+1 VERSIONINFO
+FILEVERSION 0,1,0,0
+PRODUCTVERSION 0,1,0,0
+FILEFLAGSMASK 0x3fL
+FILEFLAGS 0x0L
+FILEOS 0x40004L
+FILETYPE 0x1L
+FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", "RBoot"
+            VALUE "FileDescription", "RBoot - Windows boot USB, one-click reinstall and disk tool"
+            VALUE "FileVersion", "0.1.0.0"
+            VALUE "InternalName", "rboot"
+            VALUE "LegalCopyright", "Copyright (C) RBoot"
+            VALUE "OriginalFilename", "rboot.exe"
+            VALUE "ProductName", "RBoot"
+            VALUE "ProductVersion", "0.1.0.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

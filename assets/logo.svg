@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <!-- 背景：VS Code 蓝系，左上亮、右下沉 -->
+    <linearGradient id="bg" x1="0.1" y1="0" x2="0.9" y2="1">
+      <stop offset="0" stop-color="#46a9ff"/>
+      <stop offset="0.5" stop-color="#0b72dd"/>
+      <stop offset="1" stop-color="#0a3b86"/>
+    </linearGradient>
+    <!-- 顶部高光 -->
+    <radialGradient id="gloss" cx="0.28" cy="0.06" r="0.85">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.34"/>
+      <stop offset="0.55" stop-color="#ffffff" stop-opacity="0"/>
+    </radialGradient>
+    <!-- 底部暗角，增加厚度 -->
+    <linearGradient id="vignette" x1="0" y1="0.55" x2="0" y2="1">
+      <stop offset="0" stop-color="#001a44" stop-opacity="0"/>
+      <stop offset="1" stop-color="#001a44" stop-opacity="0.38"/>
+    </linearGradient>
+    <!-- “R”右腿：Rust 橙，寓意启动箭头 -->
+    <linearGradient id="leg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#ffc27a"/>
+      <stop offset="0.5" stop-color="#ff8a3d"/>
+      <stop offset="1" stop-color="#f4511e"/>
+    </linearGradient>
+    <linearGradient id="glyph" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#d6e8ff"/>
+    </linearGradient>
+    <filter id="shadow" x="-20%" y="-20%" width="140%" height="150%">
+      <feGaussianBlur in="SourceAlpha" stdDeviation="9"/>
+      <feOffset dy="12"/>
+      <feComponentTransfer><feFuncA type="linear" slope="0.45"/></feComponentTransfer>
+      <feMerge><feMergeNode/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+  </defs>
+
+  <!-- 圆角方块底板 -->
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#bg)"/>
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#vignette)"/>
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#gloss)"/>
+  <rect x="17" y="17" width="478" height="478" rx="111" fill="none" stroke="#ffffff" stroke-opacity="0.22" stroke-width="2"/>
+
+  <!-- 字母 R：竖干 + 圆弧 + 橙色斜腿 -->
+  <g transform="translate(-16 -10)" filter="url(#shadow)" fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M176 392 V136 H284 C340 136 376 171 376 222 C376 273 340 308 284 308 H176" stroke="url(#glyph)" stroke-width="62"/>
+    <path d="M286 312 L372 392" stroke="url(#leg)" stroke-width="62"/>
+  </g>
+</svg>
