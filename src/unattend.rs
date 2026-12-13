@@ -721,13 +721,17 @@ pub fn guard_script(cfg: &UnattendConfig) -> String {
     p("rem --- 0. one-shot token: this USB must be armed and not yet used");
     p(&format!("if not exist \"%RB_HERE%{ARMED_FLAG}\" goto :stale"));
     if cfg.pe_strict_env {
-        p("rem --- 1. boot mode of this WinPE must match the partition layout in the answer file (1=BIOS, 2=UEFI)");
-        p("rem     PEFirmwareType is only populated after `wpeutil UpdateBootInfo` (Microsoft documented procedure)");
-        p("wpeutil UpdateBootInfo >nul 2>&1");
+        p("rem --- 1. boot mode of this WinPE vs the partition layout in the answer file (1=BIOS, 2=UEFI).");
+        p("rem     Only a KNOWN mismatch stops the run. If the mode cannot be read, continue: this check only protects against");
+        p("rem     a failed install, not against data loss (the disk-identity checks below are what protect data).");
+        p("wpeutil UpdateBootInfo > \"%RB_T%\\rb_w.out\" 2>&1");
+        p("type \"%RB_T%\\rb_w.out\" >> \"%RB_LOG%\"");
         p("set RB_PEFW=");
-        p("for /f \"tokens=3\" %%a in ('reg query HKLM\\System\\CurrentControlSet\\Control /v PEFirmwareType 2^>nul ^| findstr /i PEFirmwareType') do set RB_PEFW=%%a");
+        p("reg query HKLM\\System\\CurrentControlSet\\Control /v PEFirmwareType > \"%RB_T%\\rb_f.out\" 2>&1");
+        p("type \"%RB_T%\\rb_f.out\" >> \"%RB_LOG%\"");
+        p("for /f \"usebackq tokens=1,2,3\" %%a in (\"%RB_T%\\rb_f.out\") do if /i \"%%a\"==\"PEFirmwareType\" set RB_PEFW=%%c");
         p(">> \"%RB_LOG%\" echo PEFirmwareType=%RB_PEFW%");
-        p("if not \"%RB_PEFW%\"==\"0x%RB_FW%\" goto :fwbad");
+        p("if \"%RB_PEFW%\"==\"\" (>> \"%RB_LOG%\" echo WARNING: boot mode unknown, continuing) else if not \"%RB_PEFW%\"==\"0x%RB_FW%\" goto :fwbad");
     }
     p("rem --- 2. Disk ID of the disk with this number must equal the ID recorded when the USB was prepared");
     p("del \"%RB_T%\\rb_a.out\" >nul 2>&1");

@@ -1,6 +1,6 @@
 [package]
 name = "rboot"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 rust-version = "1.88"
 description = "RBoot - 轻量级单文件 Windows 启动盘制作工具"

@@ -343,6 +343,9 @@ mod tests {
         c.pe_strict_env = false;
         std::fs::write("target/armed.flag", "x").unwrap();
         std::fs::write("target/guard_ok.cmd", guard_script(&c)).unwrap();
+        c.pe_strict_env = true;
+        std::fs::write("target/guard_strict.cmd", guard_script(&c)).unwrap();
+        c.pe_strict_env = false;
         c.disk_id = "{00000000-0000-0000-0000-000000000000}".into();
         std::fs::write("target/guard_bad.cmd", guard_script(&c)).unwrap();
     }
