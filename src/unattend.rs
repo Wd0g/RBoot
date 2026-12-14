@@ -311,15 +311,25 @@ pub fn guard_launcher(stop_cmd: &str) -> String {
 }
 
 /// 新增分区盘符的补设命令（PowerShell，按分区号；失败不影响安装）。
-pub fn letter_fix_command(cfg: &UnattendConfig) -> Option<String> {
+///
+/// 每个新分区单独一条命令：应答文件的 `RunSynchronousCommand\Path` 最长 259 个字符，
+/// 把所有分区写进一条命令（即使只有一个新分区也超过上限）会让 Windows Setup 在
+/// specialize 阶段判定应答文件无效。
+pub fn letter_fix_commands(cfg: &UnattendConfig) -> Vec<String> {
     if cfg.system_size_mb.is_none() || cfg.extra.is_empty() {
-        return None;
+        return Vec::new();
     }
-    let pairs: Vec<String> = cfg.extra.iter().enumerate().map(|(i, e)| format!("@({},'{}')", cfg.extra_partition_number(i), e.letter)).collect();
-    Some(format!(
-        "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"try {{ $c = Get-Partition -DriveLetter C; foreach ($m in @({})) {{ try {{ Get-Partition -DiskNumber $c.DiskNumber -PartitionNumber $m[0] | Set-Partition -NewDriveLetter $m[1] }} catch {{ }} }} }} catch {{ }}; exit 0\"",
-        pairs.join(",")
-    ))
+    cfg.extra
+        .iter()
+        .enumerate()
+        .map(|(i, e)| {
+            format!(
+                "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"try {{ Get-Partition -DiskNumber (Get-Partition -DriveLetter C).DiskNumber -PartitionNumber {} | Set-Partition -NewDriveLetter {} -ErrorAction Stop }} catch {{ }}; exit 0\"",
+                cfg.extra_partition_number(i),
+                e.letter
+            )
+        })
+        .collect()
 }
 fn reg_cmd(order: u32, key_cmd: &str, indent: &str) -> String {
     format!(
@@ -466,7 +476,7 @@ pub fn generate(cfg: &UnattendConfig) -> Result<String> {
     }
     // 新增分区的盘符：安装阶段不指定盘符（WinPE 里的盘符与新系统无关，可能与 U 盘等冲突），
     // 进入新系统后再按分区号补设（失败不影响安装；首次登录会再补一次）。
-    if let Some(cmd) = letter_fix_command(cfg) {
+    for cmd in letter_fix_commands(cfg) {
         x.push_str(&reg_cmd(o, &cmd, "        "));
         o += 1;
     }
@@ -536,7 +546,7 @@ pub fn wants_shell_tweaks(cfg: &UnattendConfig) -> bool {
 }
 
 fn wants_first_logon(cfg: &UnattendConfig) -> bool {
-    wants_shell_tweaks(cfg) || letter_fix_command(cfg).is_some()
+    wants_shell_tweaks(cfg) || !letter_fix_commands(cfg).is_empty()
 }
 
 /// 生成 SetupComplete.cmd 中属于 RBoot 的片段（CRLF，纯 ASCII）；无需调整时返回 None。
@@ -653,7 +663,7 @@ fn first_logon_commands(cfg: &UnattendConfig) -> String {
         return String::new();
     }
     let mut cmds: Vec<(&str, String)> = Vec::new();
-    if let Some(c) = letter_fix_command(cfg) {
+    for c in letter_fix_commands(cfg) {
         cmds.push(("设置新分区盘符", c));
     }
     if cfg.show_ext_hidden {
@@ -845,6 +855,16 @@ mod tests {
         ExtraPartition { size_mb: size_gb.map(|g| g * 1024), letter, label: label.into() }
     }
 
+    /// 应答文件里所有 RunSynchronousCommand 的 Path 都必须不超过 schema 的 259 字符上限。
+    /// （XML 转义后的长度只会更长，按原始文本检查已足够严格。）
+    fn assert_paths_within_limit(xml: &str) {
+        let paths: Vec<&str> = xml.split("<Path>").skip(1).filter_map(|s| s.split("</Path>").next()).collect();
+        assert!(!paths.is_empty());
+        for p in paths {
+            assert!(p.chars().count() <= 259, "Path 超过 259 字符（{}）：{p}", p.chars().count());
+        }
+    }
+
     #[test]
     fn custom_size_and_multiple_partitions() {
         let mut c = cfg();
@@ -862,7 +882,10 @@ mod tests {
             let _ = l;
         }
         assert!(x.contains("数据&amp;备份"));
-        assert!(x.contains("@(4,&apos;D&apos;),@(5,&apos;E&apos;),@(6,&apos;F&apos;)"));
+        for (n, l) in [(4, 'D'), (5, 'E'), (6, 'F')] {
+            assert!(x.contains(&format!("-PartitionNumber {n} | Set-Partition -NewDriveLetter {l} -ErrorAction Stop")));
+        }
+        assert_paths_within_limit(&x);
         assert_eq!(x.matches("<WillWipeDisk>true</WillWipeDisk>").count(), 1);
         assert_eq!(c.available_after_system_mb().unwrap() > 700_000, true);
     }
@@ -885,10 +908,25 @@ mod tests {
         c.system_size_mb = Some(100 * 1024);
         c.extra = vec![ex(Some(50), 'D', "A"), ex(None, 'E', "B")];
         let x = generate(&c).unwrap();
-        assert!(x.contains("@(3,&apos;D&apos;),@(4,&apos;E&apos;)"));
+        assert!(x.contains("-PartitionNumber 3 | Set-Partition -NewDriveLetter D"));
+        assert!(x.contains("-PartitionNumber 4 | Set-Partition -NewDriveLetter E"));
+        assert_paths_within_limit(&x);
         assert!(x.contains("<PartitionID>2</PartitionID>"));
         c.extra = vec![ex(Some(10), 'D', "A"), ex(Some(10), 'E', "B"), ex(None, 'F', "C")];
         assert!(generate(&c).is_err(), "MBR allows at most 4 primary partitions");
+    }
+
+    #[test]
+    fn every_letter_fix_command_fits_the_schema_path_limit() {
+        let mut c = cfg();
+        c.disk_size = 10_000_000_000_000;
+        c.system_size_mb = Some(100 * 1024);
+        c.extra = "DEFGHIJKLM".chars().map(|l| ex(Some(100), l, "Data")).collect();
+        assert_eq!(c.extra.len(), max_extra(true));
+        let x = generate(&c).unwrap();
+        assert_paths_within_limit(&x);
+        // 每个新分区在 specialize 与 FirstLogonCommands 中各有一条命令
+        assert_eq!(x.matches("Set-Partition -NewDriveLetter").count(), 20);
     }
 
     #[test]
