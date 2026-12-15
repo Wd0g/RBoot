@@ -112,7 +112,7 @@ cargo build --release --locked   # target\release\rboot.exe
 cargo test --locked              # 单元测试（不运行 #[ignore] 的磁盘 / 联网自测）
 ```
 
-要求：Windows 10/11 x64；**Rust 1.89+**（MSRV；`Cargo.toml` 的 `rust-version = "1.89"`，CI / Release 固定 Rust 1.89.0）与 MSVC 工具链 + Windows SDK。gpui 的着色器需要 Windows SDK 里的 `fxc.exe`（CI 会自动定位；本机有多个 SDK 或自动定位失败时，可手动设置 `GPUI_FXC_PATH` 指向 x64 版本的 `fxc.exe`）。静态 CRT 由 `.cargo/config.toml` 设置（`+crt-static`）。依赖固定为 `gpui-unofficial =1.14.2`（与 gpuikit 0.9.0 匹配）。
+要求：Windows 10/11 x64；**Rust 1.100+**（MSRV；`Cargo.toml` 的 `rust-version = "1.100"`，CI / Release 固定 Rust 1.100.1；锁定依赖中的 gpui-util 1.32 需要 `slice::as_array`（1.93 稳定）、gpui-macros 1.32 需要 `str::trim_prefix`（1.100 稳定））与 MSVC 工具链 + Windows SDK。gpui 的着色器需要 Windows SDK 里的 `fxc.exe`（CI 会自动定位；本机有多个 SDK 或自动定位失败时，可手动设置 `GPUI_FXC_PATH` 指向 x64 版本的 `fxc.exe`）。静态 CRT 由 `.cargo/config.toml` 设置（`+crt-static`）。依赖固定为 `gpui-unofficial =1.14.2`（与 gpuikit 0.9.0 匹配）。
 
 本机完整测试记录（Windows 10 + MSVC/SDK/fxc、cargo test、release 构建、守卫 mock 仿真、UI 冒烟）见 [docs/TEST_REPORT.md](docs/TEST_REPORT.md)。管理员级 VHD e2e / 系统只读测试可运行 `scripts/run-admin-tests.ps1`（会弹一次 UAC；只操作新建测试 VHD，不写物理盘/NVRAM）。
 

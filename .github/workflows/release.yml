@@ -26,9 +26,11 @@ jobs:
         with:
           persist-credentials: false
 
-      # 固定 Rust 1.89.0：与 Cargo.toml 的 rust-version = "1.89" 一致（MSRV），构建可复现。
-      # action 固定到 commit SHA（对应 1.89.0 分支），避免上游分支移动。
-      - uses: dtolnay/rust-toolchain@e7034d06f556bc56f6786eea364de027532b4da5 # 1.89.0
+      # 固定 Rust 1.100.1：与 Cargo.toml 的 rust-version = "1.100" 一致（MSRV），构建可复现。
+      # 锁定依赖中的 gpui-util 1.32 需要 slice::as_array（1.93）、gpui-macros 1.32 需要
+      # str::trim_prefix（1.100）。
+      # action 固定到 commit SHA（对应 1.100.1 分支），避免上游分支移动。
+      - uses: dtolnay/rust-toolchain@be52e43a62bf64eb2a436df752ae83cd2f34e88b # 1.100.1
 
       - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2.8.2
 
@@ -194,7 +196,7 @@ jobs:
           body: |
             ## RBoot ${{ github.ref_name }}
 
-            单文件 Windows 工具：制作启动盘 / 一键全盘重装 / 磁盘格式化。
+            单文件 Windows 工具：制作启动盘 / 一键重装 / 下载 ISO / 磁盘工具。本版包含独立在线 ISO 下载页与统一界面重构（浅色“安静的安装向导”）。
 
             - 下载 `rboot.exe`，双击运行（会请求管理员权限）。
             - 校验：对照 `SHA256SUMS.txt` 核对 SHA-256。

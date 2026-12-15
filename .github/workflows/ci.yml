@@ -18,16 +18,17 @@ env:
 
 jobs:
   build-test:
-    name: Build & test (Windows, Rust 1.89 MSRV)
+    name: Build & test (Windows, Rust 1.100 MSRV)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           persist-credentials: false
 
-      # 固定 Rust 1.89.0：与 Cargo.toml 的 rust-version = "1.89" 一致，同时验证 MSRV。
-      # action 固定到 commit SHA（对应 1.89.0 分支），避免上游分支移动。
-      - uses: dtolnay/rust-toolchain@e7034d06f556bc56f6786eea364de027532b4da5 # 1.89.0
+      # 固定 Rust 1.100.1：锁定依赖中的 gpui-util 1.32 需要 slice::as_array（1.93），
+      # gpui-macros 1.32 需要 str::trim_prefix（1.100）；与 Cargo.toml 的 rust-version = "1.100" 一致。
+      # action 固定到 commit SHA（对应 1.100.1 分支），避免上游分支移动。
+      - uses: dtolnay/rust-toolchain@be52e43a62bf64eb2a436df752ae83cd2f34e88b # 1.100.1
 
       - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2.8.2
 
