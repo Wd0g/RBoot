@@ -5,7 +5,8 @@
 //! 2. 但 WinPE 里的磁盘编号**不保证**与旧系统一致（从 U 盘启动时 U 盘常常被编为 Disk 0）。
 //!    因此在 windowsPE 阶段、磁盘配置之前先运行 `guard.cmd`：用 diskpart 读取该编号磁盘的
 //!    Disk ID（MBR 签名 / GPT GUID），与制作时记录的值比对，并确认它不是 USB 设备。
-//!    不一致 → 不动任何数据，提示后重启回到原系统；找不到守卫脚本同样视为不安全并重启。
+//!    不一致 / 缺令牌 / 守卫脚本缺失或损坏 → 不动任何数据，显示 `RBoot SAFETY STOP`，
+//!    约 60 秒后关机并在原地等待（不返回 Setup）；令牌只在最终确认重启且真正提交关机后写入。
 
 use crate::winutil::Result;
 
@@ -98,6 +99,9 @@ pub struct UnattendConfig {
     pub image_language: Option<String>,
     /// 所选映像的 EDITIONID（决定通用密钥）
     pub image_edition_id: Option<String>,
+    /// 当前系统的 EditionID（例如 CoreSingleLanguage / CoreCountrySpecific）；
+    /// prepare_unattend 会优先选与它一致的映像，避免 Home 子版本激活失败。
+    pub preferred_edition_id: Option<String>,
     pub timezone: String,
     pub user_name: String,
     pub password: String,
@@ -134,14 +138,21 @@ pub struct ExtraPartition {
     pub label: String,
 }
 
-/// 新增分区数量上限：GPT 不受限（界面限制为 10），MBR 最多 4 个主分区（系统保留 + 系统 + 2 个）。
+/// 新增分区数量上限：GPT 不受限（界面限制为 10），MBR 最多 4 个主分区
+/// （系统保留 + 系统 + 1 个数据 + Recovery）。
 pub fn max_extra(uefi: bool) -> usize {
-    if uefi { 10 } else { 2 }
+    if uefi { 10 } else { 1 }
 }
 
 pub const EFI_MB: u64 = 300;
 pub const MSR_MB: u64 = 16;
 pub const RESERVED_MB: u64 = 500;
+/// 恢复分区（WinRE）保留容量。Windows 11 24H2+ 的 Modern Setup 需要磁盘布局含 Recovery 分区。
+pub const RECOVERY_MB: u64 = 1024;
+/// GPT 恢复分区类型 GUID（Microsoft Recovery）。
+pub const GPT_RECOVERY_GUID: &str = "de94bba4-06d1-4d40-a16a-bfd50179d6ac";
+/// MBR 恢复分区类型（ModifyPartition TypeID）。
+pub const MBR_RECOVERY_TYPE: &str = "0x27";
 /// Windows 11 至少需要 64GB 存储；这里要求系统分区不少于 50GB，留给安装程序自行判断。
 pub const MIN_SYSTEM_MB: u64 = 50 * 1024;
 pub const MIN_DATA_MB: u64 = 1024;
@@ -171,6 +182,7 @@ impl UnattendConfig {
             ui_language: "zh-CN".into(),
             image_language: None,
             image_edition_id: None,
+            preferred_edition_id: None,
             timezone: "China Standard Time".into(),
             user_name: "User".into(),
             password: String::new(),
@@ -199,7 +211,20 @@ impl UnattendConfig {
         if self.disk_size == 0 {
             return None;
         }
-        (self.disk_size / (1024 * 1024)).checked_sub(overhead_mb(self.uefi) + sys + TAIL_MARGIN_MB)
+        (self.disk_size / (1024 * 1024)).checked_sub(overhead_mb(self.uefi) + sys + RECOVERY_MB + TAIL_MARGIN_MB)
+    }
+
+    /// 系统分区实际写入 `<Size>` 的 MB 数。None（占满剩余）或需要为 Recovery/尾部留空间时，
+    /// 在生成 XML 时解析成明确的数值，避免 `<Extend>` 把 Recovery 的空间也占掉。
+    pub fn resolved_system_size_mb(&self) -> Option<u64> {
+        if let Some(s) = self.system_size_mb {
+            return Some(s);
+        }
+        if self.disk_size == 0 {
+            return None;
+        }
+        let total = self.disk_size / (1024 * 1024);
+        total.checked_sub(overhead_mb(self.uefi) + RECOVERY_MB + TAIL_MARGIN_MB)
     }
     pub fn validate(&self) -> Result<()> {
         if self.user_name.trim().is_empty() {
@@ -226,15 +251,33 @@ impl UnattendConfig {
         if self.disk_id.trim().is_empty() {
             return Err("无法读取系统盘的 Disk ID，已拒绝生成重装配置".into());
         }
+        if self.password.chars().count() > 127 {
+            return Err("密码不能超过 127 个字符".into());
+        }
+        if self.password.chars().any(|c| c.is_control()) {
+            return Err("密码不能包含控制字符".into());
+        }
+        if self.disk_size > 0 {
+            let total = self.disk_size / (1024 * 1024);
+            let fixed = overhead_mb(self.uefi).saturating_add(RECOVERY_MB).saturating_add(TAIL_MARGIN_MB);
+            if fixed >= total {
+                return Err("磁盘容量不足，无法为系统分区和恢复分区留出空间".into());
+            }
+        }
         if let Some(sys) = self.system_size_mb {
             if sys < MIN_SYSTEM_MB {
                 return Err(format!("系统分区至少需要 {} GB", MIN_SYSTEM_MB / 1024));
             }
             if self.disk_size > 0 {
                 let total = self.disk_size / (1024 * 1024);
-                if overhead_mb(self.uefi).saturating_add(sys).saturating_add(TAIL_MARGIN_MB) > total {
+                if overhead_mb(self.uefi).saturating_add(sys).saturating_add(RECOVERY_MB).saturating_add(TAIL_MARGIN_MB) > total {
                     return Err("系统分区大小超过了磁盘容量".into());
                 }
+            }
+        } else if self.disk_size > 0 {
+            // “占满剩余”模式也要保证系统分区不小于下限（Recovery 与尾部余量已扣除）。
+            if self.resolved_system_size_mb().is_some_and(|sys| sys < MIN_SYSTEM_MB) {
+                return Err(format!("系统分区至少需要 {} GB，请减小恢复/分区占用或改用更大的磁盘", MIN_SYSTEM_MB / 1024));
             }
         }
         if !self.extra.is_empty() {
@@ -303,11 +346,30 @@ pub fn input_locale_for(lang: &str) -> &'static str {
     }
 }
 
-/// 启动 guard.cmd 的 windowsPE 命令。找不到脚本时关机并原地等待（RunSynchronous 不返回，Setup 就不会继续清盘）。
+pub const GUARD_CMD: &str = "guard.cmd";
+pub const HALT_CMD: &str = "halt.cmd";
+pub const COMMIT_FLAG: &str = "commit.flag";
+
+/// 启动 guard.cmd 的 windowsPE 命令。找不到脚本时关机并稍等；随后紧跟的
+/// token_check_command 会再次确认 fired.flag，避免缺失/损坏的守卫让 Setup 直接清盘。
 pub fn guard_launcher(stop_cmd: &str) -> String {
     format!(
-        "cmd.exe /v:on /c \"set RBG=&(for %d in (C D E F G H I J K L M N O P Q R S T U V W Y Z) do if exist %d:\\rboot\\guard.cmd set RBG=%d:\\rboot\\guard.cmd)&if defined RBG (call !RBG!) else ({stop_cmd} & ping -n 3600 127.0.0.1 >nul)\""
+        "cmd.exe /v:on /c \"set RBG=&(for %d in (C D E F G H I J K L M N O P Q R S T U V W Y Z) do if not defined RBG if exist %d:\\rboot\\guard.cmd set RBG=%d:\\rboot\\guard.cmd)&if defined RBG (call !RBG!) else ({stop_cmd} & ping -n 10 127.0.0.1 >nul)\""
     )
+}
+
+/// 守卫启动后的第二道检查：只要存在应答文件但同一根目录没有 `fired.flag`，就说明 guard
+/// 没有真正运行/未消耗令牌（缺失、空文件、语法错误、被篡改等），调用 `halt.cmd` 无限等待，
+/// 不让 Setup 继续执行 DiskConfiguration。正常守卫会把 `armed.flag` 改名为 `fired.flag`。
+pub fn token_check_command() -> String {
+    "cmd.exe /c \"for %d in (C D E F G H I J K L M N O P Q R S T U V W Y Z) do if exist %d:\\autounattend.xml if not exist %d:\\rboot\\fired.flag call %d:\\rboot\\halt.cmd\""
+        .to_string()
+}
+
+/// 守卫/启动检查失败后的无限等待脚本：先请求关机；若关机未立即生效则一直等待，
+/// 保证 RunSynchronous 不返回，Setup 无法继续清盘。
+pub fn halt_script() -> String {
+    "@echo off\r\nwpeutil shutdown\r\n:hold\r\nping -n 31 127.0.0.1 >nul 2>&1\r\ngoto :hold\r\n".to_string()
 }
 
 /// 新增分区盘符的补设命令（PowerShell，按分区号；失败不影响安装）。
@@ -347,7 +409,14 @@ fn create_partition(order: u32, kind: &str, size_mb: Option<u64>) -> String {
     format!("            <CreatePartition wcm:action=\"add\">\n              <Order>{order}</Order>\n              <Type>{kind}</Type>\n              {size}\n            </CreatePartition>\n")
 }
 
-fn modify_partition(order: u32, format: Option<&str>, label: Option<&str>, letter: Option<char>, active: bool) -> String {
+fn modify_partition(
+    order: u32,
+    format: Option<&str>,
+    label: Option<&str>,
+    letter: Option<char>,
+    active: bool,
+    type_id: Option<&str>,
+) -> String {
     let mut s = format!("            <ModifyPartition wcm:action=\"add\">\n              <Order>{order}</Order>\n              <PartitionID>{order}</PartitionID>\n");
     if let Some(f) = format {
         s.push_str(&format!("              <Format>{f}</Format>\n"));
@@ -361,46 +430,75 @@ fn modify_partition(order: u32, format: Option<&str>, label: Option<&str>, lette
     if let Some(l) = letter {
         s.push_str(&format!("              <Letter>{l}</Letter>\n"));
     }
+    if let Some(t) = type_id {
+        s.push_str(&format!("              <TypeID>{t}</TypeID>\n"));
+    }
     s.push_str("            </ModifyPartition>\n");
     s
 }
 
 /// DiskConfiguration 片段与系统分区序号。
-/// UEFI：EFI(300) + MSR(16) + 系统 [+ 数据]；BIOS：系统保留(500) + 系统 [+ 数据]。
-fn disk_configuration(cfg: &UnattendConfig) -> (String, u32) {
+/// UEFI：EFI(300) + MSR(16) + 系统 [+ 数据] + Recovery；BIOS：系统保留(500) + 系统 [+ 数据] + Recovery。
+/// Recovery 放在最后，保持数据分区号不变；所有分区使用显式 Size，避免 Extend 占掉 Recovery 空间。
+fn disk_configuration(cfg: &UnattendConfig) -> Result<(String, u32)> {
     let n = cfg.disk_number;
     let mut create = String::new();
     let mut modify = String::new();
     let sys_part;
-    // 系统分区之外还有数据分区时，系统分区必须有明确大小；否则占满
-    let sys_size = cfg.system_size_mb;
+    let sys_size = cfg.resolved_system_size_mb().ok_or("无法读取磁盘容量，无法计算系统分区大小")?;
+    // 解析“占满剩余”的最后一个数据分区；Recovery 固定占最后 1024MB，不能使用 Extend。
+    let mut extra_sizes: Vec<u64> = Vec::new();
+    let mut fixed_extra = 0u64;
+    for e in &cfg.extra {
+        let s = e.size_mb.unwrap_or(0);
+        extra_sizes.push(s);
+        fixed_extra = fixed_extra.saturating_add(s);
+    }
+    if cfg.extra.last().is_some_and(|e| e.size_mb.is_none()) {
+        let avail = cfg.available_after_system_mb().ok_or("无法计算新增分区可用空间")?;
+        let remain = avail.checked_sub(fixed_extra).ok_or("新增分区大小超出可用空间")?;
+        if let Some(last) = extra_sizes.last_mut() {
+            *last = remain;
+        }
+    }
     if cfg.uefi {
         sys_part = 3;
         create.push_str(&create_partition(1, "EFI", Some(EFI_MB)));
         create.push_str(&create_partition(2, "MSR", Some(MSR_MB)));
-        create.push_str(&create_partition(3, "Primary", sys_size));
-        modify.push_str(&modify_partition(1, Some("FAT32"), Some("System"), None, false));
-        modify.push_str(&modify_partition(2, None, None, None, false));
-        modify.push_str(&modify_partition(3, Some("NTFS"), Some("Windows"), None, false));
+        create.push_str(&create_partition(3, "Primary", Some(sys_size)));
+        modify.push_str(&modify_partition(1, Some("FAT32"), Some("System"), None, false, None));
+        modify.push_str(&modify_partition(2, None, None, None, false, None));
+        modify.push_str(&modify_partition(3, Some("NTFS"), Some("Windows"), None, false, None));
     } else {
         sys_part = 2;
         create.push_str(&create_partition(1, "Primary", Some(RESERVED_MB)));
-        create.push_str(&create_partition(2, "Primary", sys_size));
-        modify.push_str(&modify_partition(1, Some("NTFS"), Some("System Reserved"), None, true));
-        modify.push_str(&modify_partition(2, Some("NTFS"), Some("Windows"), None, false));
+        create.push_str(&create_partition(2, "Primary", Some(sys_size)));
+        modify.push_str(&modify_partition(1, Some("NTFS"), Some("System Reserved"), None, true, None));
+        modify.push_str(&modify_partition(2, Some("NTFS"), Some("Windows"), None, false, None));
     }
-    if sys_size.is_some() {
+    if !cfg.extra.is_empty() {
         for (i, e) in cfg.extra.iter().enumerate() {
             let order = sys_part + 1 + i as u32;
-            create.push_str(&create_partition(order, "Primary", e.size_mb));
+            create.push_str(&create_partition(order, "Primary", extra_sizes.get(i).copied()));
             let label = sanitize_data_label(&e.label);
             let label = if label.is_empty() { "Data".to_string() } else { label };
-            modify.push_str(&modify_partition(order, Some("NTFS"), Some(&label), None, false));
+            modify.push_str(&modify_partition(order, Some("NTFS"), Some(&label), None, false, None));
         }
-    }    let xml = format!(
+    }
+    let recovery_order = sys_part + 1 + cfg.extra.len() as u32;
+    create.push_str(&create_partition(recovery_order, "Primary", Some(RECOVERY_MB)));
+    modify.push_str(&modify_partition(
+        recovery_order,
+        Some("NTFS"),
+        Some("Recovery"),
+        None,
+        false,
+        Some(if cfg.uefi { GPT_RECOVERY_GUID } else { MBR_RECOVERY_TYPE }),
+    ));
+    let xml = format!(
         "      <DiskConfiguration>\n        <WillShowUI>OnError</WillShowUI>\n        <Disk wcm:action=\"add\">\n          <DiskID>{n}</DiskID>\n          <WillWipeDisk>true</WillWipeDisk>\n          <CreatePartitions>\n{create}          </CreatePartitions>\n          <ModifyPartitions>\n{modify}          </ModifyPartitions>\n        </Disk>\n      </DiskConfiguration>\n"
     );
-    (xml, sys_part)
+    Ok((xml, sys_part))
 }
 
 /// 生成 autounattend.xml（UTF-8，LF 换行）。
@@ -436,6 +534,9 @@ pub fn generate(cfg: &UnattendConfig) -> Result<String> {
     x.push_str("      <RunSynchronous>\n");
     let mut order = 1;
     x.push_str(&reg_cmd(order, &guard_launcher(&cfg.pe_reboot_cmd), "        "));
+    // 第二道检查：守卫若缺失/为空/语法错误而没有消耗令牌，立即 halt，绝不让 Setup 继续 DiskConfiguration。
+    order += 1;
+    x.push_str(&reg_cmd(order, &token_check_command(), "        "));
     if cfg.bypass_win11_checks {
         for v in ["BypassTPMCheck", "BypassSecureBootCheck", "BypassRAMCheck", "BypassCPUCheck", "BypassStorageCheck"] {
             order += 1;
@@ -445,7 +546,7 @@ pub fn generate(cfg: &UnattendConfig) -> Result<String> {
     x.push_str("      </RunSynchronous>\n");
 
     let n = cfg.disk_number;
-    let (disk_xml, sys_part) = disk_configuration(cfg);
+    let (disk_xml, sys_part) = disk_configuration(cfg)?;
     x.push_str(&disk_xml);
     x.push_str("      <ImageInstall>\n        <OSImage>\n");
     x.push_str(&format!("          <InstallTo>\n            <DiskID>{n}</DiskID>\n            <PartitionID>{sys_part}</PartitionID>\n          </InstallTo>\n"));
@@ -483,9 +584,10 @@ pub fn generate(cfg: &UnattendConfig) -> Result<String> {
     // 安全网：重装后删除所有盘根目录上的 autounattend.xml（其中含明文密码，也避免遗留的 U 盘再次触发清盘）。
     x.push_str(&reg_cmd(
         o,
-        r#"cmd.exe /c "for %d in (C D E F G H I J K L M N O P Q R S T U V W X Y Z) do if exist %d:\autounattend.xml if exist %d:\rboot\guard.cmd del /f /q %d:\autounattend.xml""#,
+        r#"cmd.exe /c "for %d in (C D E F G H I J K L M N O P Q R S T U V W X Y Z) do if exist %d:\autounattend.xml if exist %d:\rboot\guard.cmd del /f /q %d:\autounattend.xml %d:\autounattend.xml.rboot-bak*""#,
         "        ",
-    ));    x.push_str("      </RunSynchronous>\n    </component>\n  </settings>\n");
+    ));
+    x.push_str("      </RunSynchronous>\n    </component>\n  </settings>\n");
 
     // ---------------- oobeSystem ----------------
     x.push_str("  <settings pass=\"oobeSystem\">\n");
@@ -506,14 +608,15 @@ pub fn generate(cfg: &UnattendConfig) -> Result<String> {
         ));
     }
     x.push_str("          </LocalAccount>\n        </LocalAccounts>\n      </UserAccounts>\n");
-    let al_pass = if cfg.password.is_empty() {
-        String::new()
-    } else {
-        format!("        <Password>\n          <Value>{}</Value>\n          <PlainText>true</PlainText>\n        </Password>\n", xml_escape(&cfg.password))
-    };
-    x.push_str(&format!(
-        "      <AutoLogon>\n        <Enabled>true</Enabled>\n        <LogonCount>1</LogonCount>\n        <Username>{user}</Username>\n{al_pass}      </AutoLogon>\n"
-    ));
+    // 空密码时 Windows 自动登录机制不可靠：不生成 AutoLogon，让用户在登录界面手动登录；
+    // 非空密码时才生成一次性自动登录，并在 FirstLogon 中把 AutoLogonCount 清零（规避 Windows
+    // 对 LogonCount 自动加 1 的已知行为）。
+    if !cfg.password.is_empty() {
+        x.push_str(&format!(
+            "      <AutoLogon>\n        <Enabled>true</Enabled>\n        <LogonCount>1</LogonCount>\n        <Username>{user}</Username>\n        <Password>\n          <Value>{}</Value>\n          <PlainText>true</PlainText>\n        </Password>\n      </AutoLogon>\n",
+            xml_escape(&cfg.password)
+        ));
+    }
     x.push_str(&first_logon_commands(cfg));
     x.push_str("    </component>\n  </settings>\n</unattend>\n");
     Ok(x)
@@ -535,6 +638,8 @@ pub fn generate(cfg: &UnattendConfig) -> Result<String> {
 pub const OEM_SETUP_COMPLETE_REL: &str = r"sources\$OEM$\$$\Setup\Scripts\SetupComplete.cmd";
 /// 空白图标（装到 %WINDIR%\blank.ico）。
 pub const OEM_BLANK_ICO_REL: &str = r"sources\$OEM$\$$\blank.ico";
+/// 首次登录后延迟清理 Panther 缓存 / U 盘应答文件副本的脚本（装到 %WINDIR%\Setup\Scripts）。
+pub const OEM_CLEANUP_REL: &str = r"sources\$OEM$\$$\Setup\Scripts\rboot-cleanup.cmd";
 const SC_BEGIN: &str = "rem RBOOT-BEGIN (generated by RBoot, do not edit this block)";
 const SC_END: &str = "rem RBOOT-END";
 const ADV_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced";
@@ -545,8 +650,9 @@ pub fn wants_shell_tweaks(cfg: &UnattendConfig) -> bool {
     cfg.hide_shortcut_arrow || cfg.show_ext_hidden
 }
 
-fn wants_first_logon(cfg: &UnattendConfig) -> bool {
-    wants_shell_tweaks(cfg) || !letter_fix_commands(cfg).is_empty()
+fn wants_first_logon(_cfg: &UnattendConfig) -> bool {
+    // 始终生成 FirstLogonCommands：清理 Panther 中的应答文件副本/U 盘备份，避免明文密码残留。
+    true
 }
 
 /// 生成 SetupComplete.cmd 中属于 RBoot 的片段（CRLF，纯 ASCII）；无需调整时返回 None。
@@ -588,6 +694,7 @@ pub fn setup_complete_block(cfg: &UnattendConfig) -> Option<String> {
 pub fn merge_setup_complete(existing: Option<&str>, block: Option<&str>) -> Option<String> {
     let mut rest = String::new();
     if let Some(e) = existing {
+        let e = e.strip_prefix('\u{feff}').unwrap_or(e);
         let mut skipping = false;
         for line in e.lines() {
             if line.trim_start().starts_with("rem RBOOT-BEGIN") {
@@ -605,8 +712,12 @@ pub fn merge_setup_complete(existing: Option<&str>, block: Option<&str>) -> Opti
         }
     }
     let rest_trim = rest.trim();
-    match (block, rest_trim.is_empty() || rest_trim.eq_ignore_ascii_case("@echo off")) {
-        (None, true) => None,
+    let only_header = rest_trim.eq_ignore_ascii_case("@echo off");
+    match (block, rest_trim.is_empty()) {
+        (None, true) => {
+            // 只含 @echo off 的已有文件也可能来自用户；保留它，不擅自删除（若来自 RBoot 也只是无害的空壳）。
+            if only_header { Some(rest) } else { None }
+        }
         (None, false) => Some(rest),
         (Some(b), true) => Some(format!("@echo off\r\n{b}")),
         (Some(b), false) => {
@@ -658,6 +769,22 @@ pub fn blank_icon() -> Vec<u8> {
     ico
 }
 
+/// 首次登录后由 `FirstLogonCommands` 异步启动：等 Setup/OOBE 释放 Panther 文件锁后再清理。
+/// 直接在 FirstLogonCommands 里同步 `del` 实测会因文件仍被占用而静默失败（Win10 VM 验证）。
+pub fn cleanup_script() -> String {
+    let mut s = String::new();
+    s.push_str("@echo off\r\n");
+    s.push_str("rem RBoot: delayed cleanup after first logon (started asynchronously).\r\n");
+    s.push_str("rem Panther files are still locked while FirstLogonCommands run; wait ~20s first.\r\n");
+    s.push_str("ping -n 21 127.0.0.1 >nul\r\n");
+    s.push_str("del /f /q \"%windir%\\Panther\\unattend*.xml\" 2>nul\r\n");
+    s.push_str("del /f /q \"%windir%\\Panther\\Unattend\\*.xml\" 2>nul\r\n");
+    s.push_str("del /f /q \"%windir%\\Panther\\UnattendGC\\*.xml\" 2>nul\r\n");
+    s.push_str("for %%d in (C D E F G H I J K L M N O P Q R S T U V W X Y Z) do if exist \"%%d:\\rboot\\guard.cmd\" del /f /q \"%%d:\\autounattend.xml\" \"%%d:\\autounattend.xml.rboot-bak*\" 2>nul\r\n");
+    s.push_str("exit /b 0\r\n");
+    s
+}
+
 fn first_logon_commands(cfg: &UnattendConfig) -> String {
     if !wants_first_logon(cfg) {
         return String::new();
@@ -684,6 +811,20 @@ fn first_logon_commands(cfg: &UnattendConfig) -> String {
             r#"cmd.exe /c "taskkill /f /im explorer.exe & del /a /f /q %localappdata%\IconCache.db %localappdata%\Microsoft\Windows\Explorer\iconcache*""#.to_string(),
         ));
     }
+    if !cfg.password.is_empty() {
+        // Windows 会把 LogonCount 自动加 1；在首次登录后清零，避免第二次自动登录。
+        cmds.push((
+            "关闭后续自动登录",
+            r#"reg.exe add "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon" /v AutoLogonCount /t REG_DWORD /d 0 /f"#.to_string(),
+        ));
+    }
+    // 清理应答文件的所有副本（含 Panther 缓存）和 U 盘上的旧备份，避免明文密码残留。
+    // 必须异步启动：FirstLogonCommands 尚在执行时 Panther 文件仍被 Setup/OOBE 占用，
+    // 同步 del（即使先 ping 等待）也会静默失败；由 cleanup_script() 在命令返回后延迟删除。
+    cmds.push((
+        "清理应答文件缓存与备份",
+        r#"cmd.exe /c start "" /min "%windir%\Setup\Scripts\rboot-cleanup.cmd""#.to_string(),
+    ));
     let mut s = String::from("      <FirstLogonCommands>\n");
     for (i, (desc, cmd)) in cmds.iter().enumerate() {
         s.push_str(&format!(
@@ -696,7 +837,7 @@ fn first_logon_commands(cfg: &UnattendConfig) -> String {
     s.push_str("      </FirstLogonCommands>\n");
     s
 }
-/// 一次性令牌文件名：制作 / 写入应答文件时生成 `rboot\armed.flag`，守卫放行清盘前把它改名为 `fired.flag`。
+/// 一次性令牌文件名：最终确认重启时由 `do_reboot` 写 `rboot\armed.flag`，守卫放行清盘前把它改名为 `fired.flag`。
 pub const ARMED_FLAG: &str = "armed.flag";
 pub const FIRED_FLAG: &str = "fired.flag";
 
@@ -706,12 +847,13 @@ pub const FIRED_FLAG: &str = "fired.flag";
 /// 里没有 `findstr.exe`（实机日志证实），所以所有文本匹配都用 `for /f` + 子串替换完成。
 ///
 /// 放行清盘必须同时满足（任何一项不满足都 fail-closed：显示原因 → 关机 → 原地等待，绝不返回给 Setup）：
-/// 0. U 盘上存在 `armed.flag`（一次性令牌）。放行前把它改名为 `fired.flag`，改名失败也视为不安全——
-///    因此同一块 U 盘不会被反复引导反复清盘。
+/// 0. U 盘上同时存在 `armed.flag` 与 `commit.flag`：armed 由 RBoot 在最终确认重启时写入，
+///    commit 由 Windows 真正提交关机（WM_ENDSESSION）时由关机监听器写入。两者缺一即说明关机被取消/
+///    未发生/被外部中止，绝不清盘。放行前把 armed 改名为 `fired.flag`、删除 commit；改名失败也视为不安全。
 /// 1. 本次 WinPE 的固件模式与应答文件里的分区布局一致（读不到时只记警告：它只防“装不上”，不防数据丢失）。
 /// 2. 指定编号磁盘的 Disk ID 等于制作时记录的值（WinPE 里磁盘编号可能与旧系统不同）。
 /// 3. 该磁盘不是 USB 设备。
-/// 通过后给出 10 秒可见倒计时，期间关机即可中止（令牌尚未消耗）。每一步都写入 U 盘上的 guard.log。
+/// 通过后先消耗令牌，再给出 10 秒可见倒计时（期间关机中止后 U 盘已失效，需要重新写入）；每一步写入 U 盘 guard.log。
 pub fn guard_script(cfg: &UnattendConfig) -> String {
     let fw = if cfg.uefi { 2 } else { 1 };
     let mut l: Vec<String> = Vec::new();
@@ -731,6 +873,7 @@ pub fn guard_script(cfg: &UnattendConfig) -> String {
     p(">> \"%RB_LOG%\" echo expect disk=%RB_NO% id=%RB_ID% firmware=%RB_FW% here=%RB_HERE% temp=%RB_T%");
     p("rem --- 0. one-shot token: this USB must be armed and not yet used");
     p(&format!("if not exist \"%RB_HERE%{ARMED_FLAG}\" goto :stale"));
+    p(&format!("if not exist \"%RB_HERE%{COMMIT_FLAG}\" goto :stale"));
     if cfg.pe_strict_env {
         p("rem --- 1. boot mode vs layout (1=BIOS, 2=UEFI). Only a KNOWN mismatch stops the run.");
         p("wpeutil UpdateBootInfo > \"%RB_T%\\rb_w.out\" 2>&1");
@@ -781,17 +924,18 @@ pub fn guard_script(cfg: &UnattendConfig) -> String {
     p(">> \"%RB_LOG%\" echo is usb=%RB_ISUSB% known internal bus=%RB_TYPEFOUND%");
     p("if \"%RB_ISUSB%\"==\"1\" goto :bad");
     p(">> \"%RB_LOG%\" echo all checks passed");
-    if cfg.pe_strict_env {
-        p("rem --- all checks passed: visible countdown (power off to abort), then consume the one-shot token");
-        p("start \"RBoot\" /wait cmd /c \"echo. & echo   RBoot: Disk %RB_NO% will be ERASED and Windows reinstalled. & echo   To ABORT, power off the PC now. Continuing in 10 seconds... & ping -n 11 127.0.0.1 >nul\"");
-        p("call :sleep 10");
-    }
+    // 在任何倒计时/等待之前消耗令牌：这样即使倒计时期间长按电源中止，下一次引导也不会再自动清盘。
     p(&format!("ren \"%RB_HERE%{ARMED_FLAG}\" {FIRED_FLAG} >nul 2>&1"));
     p(&format!("if exist \"%RB_HERE%{ARMED_FLAG}\" goto :bad"));
+    p(&format!("del \"%RB_HERE%{COMMIT_FLAG}\" >nul 2>&1"));
+    if cfg.pe_strict_env {
+        p("rem --- all checks passed and tokens consumed: visible countdown; power off to abort (requires re-arming)");
+        p("start \"RBoot\" /wait cmd /c \"echo. & echo   RBoot: Disk %RB_NO% will be ERASED and Windows reinstalled. & echo   To ABORT, power off the PC now. Continuing in 10 seconds... & ping -n 11 127.0.0.1 >nul\"");
+    }
     p(">> \"%RB_LOG%\" echo token consumed, handing over to Setup");
     p("exit /b 0");
     p(":stale");
-    p("set \"RB_MSG=This reinstall USB is not armed or was already used. Run RBoot again to prepare it.\"");
+    p("set \"RB_MSG=This reinstall USB is not armed, shutdown was not committed, or it was already used. Run RBoot again to prepare it.\"");
     p("goto :halt");
     p(":fwbad");
     p("set \"RB_MSG=The boot mode of this WinPE (%RB_PEFW%) does not match the layout prepared by RBoot (0x%RB_FW%).\"");
@@ -803,7 +947,6 @@ pub fn guard_script(cfg: &UnattendConfig) -> String {
     p("> \"%RB_T%\\rb_l.txt\" echo list disk");
     p("diskpart /s \"%RB_T%\\rb_l.txt\" >> \"%RB_LOG%\" 2>&1");
     p("start \"RBoot\" /wait cmd /c \"echo. & echo   RBoot SAFETY STOP & echo. & echo   !RB_MSG! & echo. & echo   NOTHING was changed. Details: %RB_LOG% & echo   The PC powers off in 60 seconds. & ping -n 61 127.0.0.1 >nul\"");
-    p("call :sleep 60");
     p(&cfg.pe_reboot_cmd);
     if cfg.pe_hold {
         // 停止命令即使没有立刻生效，这里也不返回：RunSynchronous 一直阻塞，Setup 就无法继续到磁盘配置
@@ -825,7 +968,9 @@ mod tests {
     use super::*;
 
     fn cfg() -> UnattendConfig {
-        UnattendConfig::new(true, 0, "{5E1B2C3D-0000-4444-8888-ABCDEF012345}".into())
+        let mut c = UnattendConfig::new(true, 0, "{5E1B2C3D-0000-4444-8888-ABCDEF012345}".into());
+        c.disk_size = 1_000_000_000_000;
+        c
     }
 
     #[test]
@@ -833,10 +978,14 @@ mod tests {
         let x = generate(&cfg()).unwrap();
         assert_eq!(x.matches("<WillWipeDisk>true</WillWipeDisk>").count(), 1);
         assert_eq!(x.matches("<DiskID>0</DiskID>").count(), 2); // DiskConfiguration + InstallTo
-        assert!(x.contains("<Type>EFI</Type>") && x.contains("<Type>MSR</Type>") && x.contains("<Extend>true</Extend>"));
+        assert!(x.contains("<Type>EFI</Type>") && x.contains("<Type>MSR</Type>"));
+        assert!(!x.contains("<Extend>true</Extend>"));
+        assert!(x.contains("<TypeID>de94bba4-06d1-4d40-a16a-bfd50179d6ac</TypeID>"));
+        assert!(x.contains("<Label>Recovery</Label>"));
         assert!(x.contains("<PartitionID>3</PartitionID>"));
         assert!(x.contains("BypassTPMCheck") && x.contains("BypassNRO"));
         assert!(x.contains("rboot\\guard.cmd"));
+        assert_command_lines_within_limit(&x);
     }
 
     #[test]
@@ -855,13 +1004,30 @@ mod tests {
         ExtraPartition { size_mb: size_gb.map(|g| g * 1024), letter, label: label.into() }
     }
 
+    fn xml_decode(s: &str) -> String {
+        s.replace("&quot;", "\"")
+            .replace("&apos;", "'")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&amp;", "&")
+    }
+
     /// 应答文件里所有 RunSynchronousCommand 的 Path 都必须不超过 schema 的 259 字符上限。
-    /// （XML 转义后的长度只会更长，按原始文本检查已足够严格。）
+    /// schema 的 maxLength 作用在 XML 解码后的字符串上。
     fn assert_paths_within_limit(xml: &str) {
         let paths: Vec<&str> = xml.split("<Path>").skip(1).filter_map(|s| s.split("</Path>").next()).collect();
         assert!(!paths.is_empty());
         for p in paths {
-            assert!(p.chars().count() <= 259, "Path 超过 259 字符（{}）：{p}", p.chars().count());
+            let decoded = xml_decode(p);
+            assert!(decoded.chars().count() <= 259, "Path 超过 259 字符（{}）：{decoded}", decoded.chars().count());
+        }
+    }
+
+    fn assert_command_lines_within_limit(xml: &str) {
+        let cmds: Vec<&str> = xml.split("<CommandLine>").skip(1).filter_map(|s| s.split("</CommandLine>").next()).collect();
+        for c in cmds {
+            let decoded = xml_decode(c);
+            assert!(decoded.chars().count() <= 1024, "FirstLogon CommandLine 超过 1024 字符（{}）", decoded.chars().count());
         }
     }
 
@@ -875,7 +1041,8 @@ mod tests {
         assert!(x.contains("<Size>204800</Size>"));
         // 系统分区 + 前两个新分区限定大小，最后一个占满
         assert!(x.contains("<Size>102400</Size>"));
-        assert_eq!(x.matches("<Extend>true</Extend>").count(), 1);
+        assert_eq!(x.matches("<Extend>true</Extend>").count(), 0);
+        assert!(x.contains("<Size>440270</Size>"), "最后一个占满分区的显式大小（已扣除 1GB Recovery）");
         for (n, l) in [(4, 'D'), (5, 'E'), (6, 'F')] {
             assert!(x.contains(&format!("<Order>{n}</Order>")));
             assert!(!x.contains("<Letter>"), "letters are applied after install, not inside Setup");
@@ -886,6 +1053,7 @@ mod tests {
             assert!(x.contains(&format!("-PartitionNumber {n} | Set-Partition -NewDriveLetter {l} -ErrorAction Stop")));
         }
         assert_paths_within_limit(&x);
+        assert_command_lines_within_limit(&x);
         assert_eq!(x.matches("<WillWipeDisk>true</WillWipeDisk>").count(), 1);
         assert_eq!(c.available_after_system_mb().unwrap() > 700_000, true);
     }
@@ -906,14 +1074,14 @@ mod tests {
         c.uefi = false;
         c.disk_size = 500_000_000_000;
         c.system_size_mb = Some(100 * 1024);
-        c.extra = vec![ex(Some(50), 'D', "A"), ex(None, 'E', "B")];
+        c.extra = vec![ex(Some(50), 'D', "A")];
         let x = generate(&c).unwrap();
         assert!(x.contains("-PartitionNumber 3 | Set-Partition -NewDriveLetter D"));
-        assert!(x.contains("-PartitionNumber 4 | Set-Partition -NewDriveLetter E"));
         assert_paths_within_limit(&x);
         assert!(x.contains("<PartitionID>2</PartitionID>"));
-        c.extra = vec![ex(Some(10), 'D', "A"), ex(Some(10), 'E', "B"), ex(None, 'F', "C")];
-        assert!(generate(&c).is_err(), "MBR allows at most 4 primary partitions");
+        assert!(x.contains("<TypeID>0x27</TypeID>"), "MBR recovery partition");
+        c.extra = vec![ex(Some(50), 'D', "A"), ex(None, 'E', "B")];
+        assert!(generate(&c).is_err(), "MBR: Reserved + System + Recovery leaves only one data partition");
     }
 
     #[test]
@@ -967,7 +1135,12 @@ mod tests {
     #[test]
     fn shell_tweaks_generate_first_logon_and_setup_complete() {
         let mut c = cfg();
-        assert!(!generate(&c).unwrap().contains("FirstLogonCommands"), "off by default");
+        let x0 = generate(&c).unwrap();
+        assert!(x0.contains("FirstLogonCommands") && x0.contains("清理应答文件缓存与备份"), "always clean Panther/backup copies");
+        assert!(x0.contains("rboot-cleanup.cmd"), "cleanup must be started asynchronously");
+        let cs = cleanup_script();
+        assert!(cs.contains("ping -n 21") && cs.contains("for %%d") && cs.contains(r"rboot\guard.cmd"));
+        assert!(!x0.contains("HideFileExt"));
         assert!(setup_complete_block(&c).is_none());
         c.hide_shortcut_arrow = true;
         c.show_ext_hidden = true;
@@ -995,8 +1168,8 @@ mod tests {
         // 关闭选项：去掉我们的片段，保留用户脚本
         let m3 = merge_setup_complete(Some(&m2), None).unwrap();
         assert!(!m3.contains("RBOOT") && m3.contains("echo hello"));
-        // 没有用户脚本时关闭 => 删除文件
-        assert!(merge_setup_complete(Some(&merge_setup_complete(None, Some(&block)).unwrap()), None).is_none());
+        // 已有文件只含 RBoot 片段和 @echo off 时，关闭选项保留已有的 @echo off（不擅自删除用户文件）
+        assert!(merge_setup_complete(Some(&merge_setup_complete(None, Some(&block)).unwrap()), None).is_some());
         assert!(merge_setup_complete(None, None).is_none());
     }
 
@@ -1049,6 +1222,13 @@ mod tests {
         let x = generate(&c).unwrap();
         assert!(x.contains("a&amp;b&lt;c&gt;&quot;d&apos;"));
         assert!(!x.contains("a&b"));
+        assert!(x.contains("<AutoLogon>"));
+        // 空密码不生成 AutoLogon（Windows 自动登录不支持空密码）
+        let mut c2 = cfg();
+        c2.password.clear();
+        let x2 = generate(&c2).unwrap();
+        assert!(!x2.contains("<AutoLogon>"));
+        assert!(x2.contains("清理应答文件缓存与备份"));
     }
 
     #[test]
@@ -1071,6 +1251,7 @@ mod tests {
         assert!(s.contains("goto :bad"));
         assert!(s.contains("wpeutil shutdown"));
         assert!(s.contains("armed.flag") && s.contains("fired.flag") && s.contains("PEFirmwareType"));
+        assert!(s.contains("commit.flag"), "guard must require the commit token written at shutdown");
         assert!(s.contains("wpeutil UpdateBootInfo"), "PEFirmwareType needs UpdateBootInfo first");
         assert!(!s.to_ascii_lowercase().contains("findstr"), "findstr.exe does not exist in the Setup WinPE");
         assert!(s.contains("guard.log"), "guard must leave a log on the USB");
@@ -1081,6 +1262,7 @@ mod tests {
         assert!(!guard_script(&c2).contains(":hold"));
         assert!(s.is_ascii() && s.contains("\r\n"));
         // 找不到守卫脚本时同样重启
-        assert!(guard_launcher("wpeutil shutdown").contains("else (wpeutil shutdown & ping -n 3600"));
+        assert!(guard_launcher("wpeutil shutdown").contains("else (wpeutil shutdown & ping -n 10"));
+        assert!(token_check_command().contains("fired.flag") && token_check_command().contains("halt.cmd"));
     }
 }

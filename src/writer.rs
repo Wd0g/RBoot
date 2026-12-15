@@ -51,11 +51,13 @@ pub struct Finished {
 pub struct Shared {
     pub state: Mutex<JobState>,
     pub cancel: AtomicBool,
+    /// 当前阶段是否可以取消；格式化 / install.wim 拆分期间置 false，UI 隐藏取消按钮。
+    cancelable: AtomicBool,
 }
 
 impl Shared {
     pub fn new() -> Arc<Shared> {
-        Arc::new(Shared { state: Mutex::new(JobState::default()), cancel: AtomicBool::new(false) })
+        Arc::new(Shared { state: Mutex::new(JobState::default()), cancel: AtomicBool::new(false), cancelable: AtomicBool::new(true) })
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, JobState> {
@@ -90,6 +92,14 @@ impl Shared {
         self.cancel.load(Ordering::Relaxed)
     }
 
+    pub fn set_cancelable(&self, v: bool) {
+        self.cancelable.store(v, Ordering::Relaxed);
+    }
+
+    pub fn is_cancelable(&self) -> bool {
+        self.cancelable.load(Ordering::Relaxed)
+    }
+
     pub fn finish(&self, r: std::result::Result<Finished, String>) {
         self.lock().finished = Some(r);
     }
@@ -97,6 +107,13 @@ impl Shared {
 
 fn check_cancel(sh: &Shared) -> Result<()> {
     if sh.is_cancelled() { Err("操作已取消，U 盘内容不完整，请重新制作。".into()) } else { Ok(()) }
+}
+
+struct NonCancelable<'a>(&'a Shared);
+impl Drop for NonCancelable<'_> {
+    fn drop(&mut self) {
+        self.0.set_cancelable(true);
+    }
 }
 
 struct FileEntry {
@@ -126,15 +143,27 @@ fn is_install_wim(rel: &Path) -> bool {
     rel.to_string_lossy().replace('/', "\\").eq_ignore_ascii_case("sources\\install.wim")
 }
 
+/// 镜像/U 盘上是否存在可被 UEFI 固件加载的默认启动文件（\\EFI\\BOOT\\boot*.efi）。
+pub fn has_efi_boot(root: &Path) -> bool {
+    let dir = root.join("efi").join("boot");
+    ["bootx64.efi", "bootaa64.efi", "bootia32.efi"].iter().any(|f| dir.join(f).exists())
+}
+
 /// 校验这是一个 Windows 安装镜像，返回提示信息。
 pub fn validate_windows_iso(root: &str) -> Result<()> {
     let r = Path::new(root);
     let has = |p: &str| r.join(p).exists();
-    if !has("sources") || !(has("bootmgr") || has("efi")) {
-        return Err("该镜像不是 Windows 安装镜像（缺少 sources / bootmgr / efi），RBoot 仅支持制作 Windows 启动盘。".into());
+    if !has("sources") {
+        return Err("该镜像不是 Windows 安装镜像（缺少 sources 目录），RBoot 仅支持制作 Windows 启动盘。".into());
+    }
+    if !has("sources\\boot.wim") {
+        return Err("镜像中找不到 sources\\boot.wim，不是完整的 Windows 安装镜像。".into());
+    }
+    if !(has("bootmgr") || has_efi_boot(r)) {
+        return Err("该镜像缺少 Windows 启动文件（bootmgr 或 efi\\boot\\boot*.efi）。".into());
     }
     if !(has("sources\\install.wim") || has("sources\\install.esd") || has("sources\\install.swm")) {
-        return Err("镜像中找不到 sources\\install.wim / install.esd。".into());
+        return Err("镜像中找不到 sources\\install.wim / install.esd / install.swm。".into());
     }
     Ok(())
 }
@@ -180,8 +209,14 @@ fn run_inner(o: &JobOptions, sh: &Shared) -> Result<Finished> {
             human_size(o.disk.size)
         ));
     }
-    if o.scheme == Scheme::Gpt && !iso_root.join("efi\\boot").exists() {
-        return Err("镜像不含 UEFI 引导文件（efi\\boot），无法制作 GPT/UEFI 启动盘。".into());
+    if o.scheme == Scheme::Gpt && !has_efi_boot(&iso_root) {
+        return Err("镜像不含 UEFI 引导文件（efi\\boot\\boot*.efi），无法制作 GPT/UEFI 启动盘。".into());
+    }
+    if o.scheme == Scheme::Mbr && o.legacy_bios && !iso_root.join("bootmgr").exists() {
+        return Err("镜像缺少 bootmgr，无法写入 Legacy BIOS 引导。".into());
+    }
+    if o.scheme == Scheme::Mbr && !o.legacy_bios && !has_efi_boot(&iso_root) {
+        return Err("镜像不含 UEFI 引导文件（efi\\boot\\boot*.efi），无法制作 UEFI 启动盘。".into());
     }
 
     // ② 安全校验 + 锁定
@@ -195,6 +230,18 @@ fn run_inner(o: &JobOptions, sh: &Shared) -> Result<Finished> {
     sh.set("正在清理旧分区并重建分区表", 0.06, "");
     locked.wipe_edges()?;
     let (pstart, psectors) = locked.write_partition_table(o.scheme, 0x0C)?;
+    let used_bytes = psectors.saturating_mul(disk_info.sector_size as u64);
+    if disk_info.size.saturating_sub(used_bytes) > 4 * 1024 * 1024 {
+        warnings.push(format!(
+            "所选分区方案（{} / FAT32）或 U 盘容量受 32 位限制，仅使用 {}，其余 {} 未分配。",
+            match o.scheme {
+                Scheme::Mbr => "MBR",
+                Scheme::Gpt => "GPT",
+            },
+            human_size(used_bytes),
+            human_size(disk_info.size.saturating_sub(used_bytes))
+        ));
+    }
     sh.log(&format!(
         "分区表（{}）已写入：起始 {} MiB，大小 {}",
         match o.scheme {
@@ -205,6 +252,9 @@ fn run_inner(o: &JobOptions, sh: &Shared) -> Result<Finished> {
         human_size(psectors * disk_info.sector_size as u64)
     ));
     sh.set("正在格式化为 FAT32", 0.08, "");
+    check_cancel(sh)?;
+    let _non_cancelable = NonCancelable(sh);
+    sh.set_cancelable(false);
     let layout = locked.format_fat32(pstart, psectors, &o.label, |f| {
         sh.progress(0.08 + f * 0.04, "");
     })?;
@@ -214,12 +264,13 @@ fn run_inner(o: &JobOptions, sh: &Shared) -> Result<Finished> {
     locked.flush();
     locked.refresh();
     drop(locked);
+    drop(_non_cancelable);
     check_cancel(sh)?;
 
     // ④ 等待系统挂载
     sh.set("等待系统挂载新分区", 0.12, "");
-    let drive_root = disk::mount_partition(
-        disk_info.number,
+    let drive_root = disk::mount_partition_verified(
+        &disk_info,
         pstart * disk_info.sector_size as u64,
         Duration::from_secs(40),
         true,
@@ -230,7 +281,7 @@ fn run_inner(o: &JobOptions, sh: &Shared) -> Result<Finished> {
     // ⑤ 释放 ISO
     sh.set("正在写入系统文件", 0.15, "");
     for d in &dirs {
-        fs::create_dir_all(dest_root.join(d)).map_err(|e| format!("创建目录 {} 失败：{e}", d.display()))?;
+    create_dir_retry(&dest_root.join(d)).map_err(|e| format!("创建目录 {} 失败：{e}", d.display()))?;
     }
     // 先复制普通文件，最后处理需要拆分的 install.wim，进度更平滑。
     let mut done_bytes = 0u64;
@@ -256,13 +307,16 @@ fn run_inner(o: &JobOptions, sh: &Shared) -> Result<Finished> {
         split_wim(f, &dest_root, sh, done_bytes, total_bytes)?;
         done_bytes += f.size;
         report(done_bytes, "install.swm");
+        check_cancel(sh)?;
     }
+    check_cancel(sh)?;
 
     // ⑥ 无人值守应答文件（一键重装）
     if let Some(cfg) = &unattend_cfg {
         sh.set("正在生成无人值守应答文件", 0.955, "");
         write_unattend(cfg, &dest_root, sh)?;
     }
+    check_cancel(sh)?;
 
     // ⑦ 引导
     sh.set("正在写入引导信息并刷新缓存", 0.96, "");
@@ -302,7 +356,12 @@ fn prepare_unattend(c: &UnattendConfig, iso_root: &Path, sh: &Shared) -> Result<
         match wim::list_images(&src) {
             Ok(images) => {
                 let wanted = cfg.edition.edition_ids();
-                let found = wanted.iter().find_map(|id| images.iter().find(|i| i.edition_id.eq_ignore_ascii_case(id)));
+                // 优先选与当前系统相同的子版本（例如 Home 的 CoreSingleLanguage / CoreCountrySpecific），
+                // 否则固定先选 Core 会让 OEM 家庭版/单语言版的数字许可证无法自动激活。
+                let preferred = cfg.preferred_edition_id.as_deref().filter(|p| wanted.iter().any(|id| id.eq_ignore_ascii_case(p)));
+                let found = preferred
+                    .and_then(|p| images.iter().find(|i| i.edition_id.eq_ignore_ascii_case(p)))
+                    .or_else(|| wanted.iter().find_map(|id| images.iter().find(|i| i.edition_id.eq_ignore_ascii_case(id))));
                 match found {
                     Some(img) => {
                         sh.log(&format!("所选版本 → 映像 {}：{}", img.index, img.name));
@@ -330,26 +389,92 @@ fn prepare_unattend(c: &UnattendConfig, iso_root: &Path, sh: &Shared) -> Result<
 
 fn write_unattend(cfg: &UnattendConfig, dest_root: &Path, sh: &Shared) -> Result<()> {
     let xml = unattend::generate(cfg)?;
-    fs::write(dest_root.join("autounattend.xml"), xml.as_bytes()).map_err(|e| format!("写入 autounattend.xml 失败：{e}"))?;
     let dir = dest_root.join("rboot");
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    fs::write(dir.join("guard.cmd"), unattend::guard_script(cfg).as_bytes()).map_err(|e| format!("写入 guard.cmd 失败：{e}"))?;
-    // 一次性令牌：守卫放行清盘前会把它改名为 fired.flag；每次写入应答文件都重新“上膛”
-    let _ = fs::remove_file(dir.join(unattend::FIRED_FLAG));
-    fs::write(dir.join(unattend::ARMED_FLAG), format!("armed for disk {} id {}\r\n", cfg.disk_number, cfg.disk_id).as_bytes())
-        .map_err(|e| format!("写入一次性令牌失败：{e}"))?;
+    create_dir_retry(&dir).map_err(|e| e.to_string())?;
+    // 先清掉旧的一次性令牌，再写新应答文件；即使中途失败也不会留下“旧令牌 + 新应答文件”的组合。
+    for f in [unattend::FIRED_FLAG, unattend::ARMED_FLAG, unattend::COMMIT_FLAG] {
+        let _ = fs::remove_file(dir.join(f));
+    }
+    write_file_retry(&dest_root.join("autounattend.xml"), xml.as_bytes()).map_err(|e| format!("写入 autounattend.xml 失败：{e}"))?;
+    write_file_retry(&dir.join("guard.cmd"), unattend::guard_script(cfg).as_bytes()).map_err(|e| format!("写入 guard.cmd 失败：{e}"))?;
+    write_file_retry(&dir.join(unattend::HALT_CMD), unattend::halt_script().as_bytes()).map_err(|e| format!("写入 halt.cmd 失败：{e}"))?;
+    // 写盘阶段只“准备”，不上膛：armed.flag 必须等用户在最后一步确认重启、系统盘/U 盘
+    // 身份复核通过、BootNext 成功写入之后，由 do_reboot 写入；commit.flag 只在 Windows
+    // 真正提交关机（WM_ENDSESSION）时由关机监听器写入。这样取消/失败/外部中止不会清盘。
     sh.log(&format!(
-        "已写入 autounattend.xml：将清空磁盘 {}（Disk ID {}），守卫脚本 rboot\\guard.cmd",
+        "已写入 autounattend.xml：目标磁盘 {}（Disk ID {}），守卫脚本 rboot\\guard.cmd；尚未上膛，需在最后一步确认重启后激活",
         cfg.disk_number, cfg.disk_id
     ));
     write_oem_tweaks(cfg, dest_root, sh)
 }
 
-/// 外观选项：把 `$OEM$` 下的 SetupComplete.cmd 与空白图标写到安装介质（Setup 会把它们拷进新系统的 %WINDIR%）。
-/// 已有的 SetupComplete.cmd 不会被覆盖：只合并 / 替换 RBoot 自己的片段；关闭选项时会清理旧片段。
+/// 找到已准备好的安装卷（根目录有 autounattend.xml 与 rboot\guard.cmd）。
+/// 使用 U 盘当前枚举到的盘符；优先保留制作时的盘符。
+pub fn find_prepared_drive(disk: &UsbDisk, preferred: &str) -> Result<String> {
+    let mut roots: Vec<String> = Vec::new();
+    if preferred.len() >= 2
+        && preferred.as_bytes()[1] == b':'
+        && disk.letters.iter().any(|l| l.eq_ignore_ascii_case(&preferred.chars().next().unwrap_or('?')))
+    {
+        roots.push(preferred.to_string());
+    }
+    for l in &disk.letters {
+        let root = format!("{l}:\\");
+        if !roots.iter().any(|r| r.eq_ignore_ascii_case(&root)) {
+            roots.push(root);
+        }
+    }
+    for root in roots {
+        let p = Path::new(&root);
+        if p.join("autounattend.xml").exists()
+            && p.join("rboot").join(unattend::GUARD_CMD).exists()
+            && p.join("rboot").join(unattend::HALT_CMD).exists()
+        {
+            return Ok(root);
+        }
+    }
+    Err("找不到已写入应答文件的 U 盘卷（U 盘可能已更换或盘符已丢失）".into())
+}
+
+/// 最后确认重启时：在 U 盘写入 armed.flag（清除旧 fired/commit）。
+pub fn arm_usb_for_reboot(drive_root: &str, disk_number: u32, disk_id: &str) -> Result<()> {
+    let root = Path::new(drive_root);
+    let dir = root.join("rboot");
+    if !root.join("autounattend.xml").exists() || !dir.join(unattend::GUARD_CMD).exists() || !dir.join(unattend::HALT_CMD).exists() {
+        return Err("U 盘上的应答文件、守卫脚本或停止脚本不存在，请重新写入后再重启".into());
+    }
+    create_dir_retry(&dir).map_err(|e| format!("无法创建 rboot 目录：{e}"))?;
+    let _ = fs::remove_file(dir.join(unattend::FIRED_FLAG));
+    let _ = fs::remove_file(dir.join(unattend::COMMIT_FLAG));
+    write_file_retry(&dir.join(unattend::ARMED_FLAG), format!("armed for disk {disk_number} id {disk_id}\r\n").as_bytes())
+        .map_err(|e| format!("写入一次性令牌失败：{e}"))?;
+    Ok(())
+}
+
+/// 取消 / 失败 / 倒计时过期时撤掉 U 盘上的 armed/commit 令牌。
+pub fn disarm_usb_tokens(drive_root: &str) -> std::result::Result<(), String> {
+    let dir = Path::new(drive_root).join("rboot");
+    let mut err = None;
+    for f in [unattend::ARMED_FLAG, unattend::COMMIT_FLAG] {
+        match fs::remove_file(dir.join(f)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => err = Some(format!("无法撤销 U 盘令牌 {f}：{e}")),
+        }
+    }
+    match err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+/// 把 `$OEM$` 下的延迟清理脚本、外观选项的 SetupComplete.cmd 与空白图标写到安装介质
+/// （Setup 会把它们拷进新系统的 %WINDIR%）。已有的 SetupComplete.cmd 不会被覆盖：
+/// 只合并 / 替换 RBoot 自己的片段；关闭选项时会清理旧片段。
 fn write_oem_tweaks(cfg: &UnattendConfig, dest_root: &Path, sh: &Shared) -> Result<()> {
     let sc = dest_root.join(unattend::OEM_SETUP_COMPLETE_REL);
     let ico = dest_root.join(unattend::OEM_BLANK_ICO_REL);
+    let cleanup = dest_root.join(unattend::OEM_CLEANUP_REL);
     let block = unattend::setup_complete_block(cfg);
     let existing = match fs::read(&sc) {
         Ok(bytes) => {
@@ -361,15 +486,21 @@ fn write_oem_tweaks(cfg: &UnattendConfig, dest_root: &Path, sh: &Shared) -> Resu
         }
         Err(_) => None,
     };
+    // 无论是否选择外观调整，都写入首次登录后的延迟清理脚本；FirstLogonCommands 会异步启动它。
+    if let Some(dir) = cleanup.parent() {
+        create_dir_retry(dir).map_err(|e| format!("创建 $OEM$ 目录失败：{e}"))?;
+    }
+    write_file_retry(&cleanup, unattend::cleanup_script().as_bytes()).map_err(|e| format!("写入 rboot-cleanup.cmd 失败：{e}"))?;
+    sh.log("已写入 $OEM$ 的 rboot-cleanup.cmd（首次登录后延迟清理）");
     if block.is_none() && existing.is_none() && !ico.exists() {
         return Ok(()); // 没选、也没有旧文件：什么都不写
     }
     match unattend::merge_setup_complete(existing.as_deref(), block.as_deref()) {
         Some(content) => {
             if let Some(dir) = sc.parent() {
-                fs::create_dir_all(dir).map_err(|e| format!("创建 $OEM$ 目录失败：{e}"))?;
+                create_dir_retry(dir).map_err(|e| format!("创建 $OEM$ 目录失败：{e}"))?;
             }
-            fs::write(&sc, content.as_bytes()).map_err(|e| format!("写入 SetupComplete.cmd 失败：{e}"))?;
+            write_file_retry(&sc, content.as_bytes()).map_err(|e| format!("写入 SetupComplete.cmd 失败：{e}"))?;
             sh.log("已写入 $OEM$ 的 SetupComplete.cmd（系统外观选项）");
         }
         None => {
@@ -378,23 +509,47 @@ fn write_oem_tweaks(cfg: &UnattendConfig, dest_root: &Path, sh: &Shared) -> Resu
     }
     if cfg.hide_shortcut_arrow {
         if let Some(dir) = ico.parent() {
-            fs::create_dir_all(dir).map_err(|e| format!("创建 $OEM$ 目录失败：{e}"))?;
+            create_dir_retry(dir).map_err(|e| format!("创建 $OEM$ 目录失败：{e}"))?;
         }
-        fs::write(&ico, unattend::blank_icon()).map_err(|e| format!("写入 blank.ico 失败：{e}"))?;
+        write_file_retry(&ico, &unattend::blank_icon()).map_err(|e| format!("写入 blank.ico 失败：{e}"))?;
     } else if fs::read(&ico).is_ok_and(|b| b == unattend::blank_icon()) {
         let _ = fs::remove_file(&ico); // 只清理自己生成的
     }
     Ok(())
 }
 
+/// 刚挂载的新 FAT32 卷可能被 Windows Defender / 索引器短暂扫描，首次创建根文件偶发
+/// ACCESS_DENIED / SHARING_VIOLATION；对可重试错误做短退避，避免把瞬时占用当成失败。
+fn retry_io<T>(mut f: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    let mut last = None;
+    for attempt in 0..8 {
+        match f() {
+            Ok(v) => return Ok(v),
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::WouldBlock) && attempt < 7 => {
+                last = Some(e);
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last.unwrap_or_else(|| std::io::Error::other("transient I/O error")))
+}
+
+fn create_dir_retry(path: &Path) -> std::io::Result<()> {
+    retry_io(|| fs::create_dir_all(path))
+}
+
+fn open_create_retry(path: &Path) -> std::io::Result<File> {
+    retry_io(|| OpenOptions::new().write(true).create(true).truncate(true).open(path))
+}
+
+fn write_file_retry(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    retry_io(|| fs::write(path, bytes))
+}
+
 fn copy_file(src: &Path, dst: &Path, buf: &mut [u8], sh: &Shared, mut on_bytes: impl FnMut(u64)) -> Result<()> {
     let mut r = File::open(src).map_err(|e| format!("读取 {} 失败：{e}", src.display()))?;
-    let mut w = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(dst)
-        .map_err(|e| format!("创建 {} 失败：{e}", dst.display()))?;
+    let mut w = open_create_retry(dst).map_err(|e| format!("创建 {} 失败：{e}", dst.display()))?;
     let mut since_sync = 0u64;
     loop {
         check_cancel(sh)?;
@@ -415,6 +570,9 @@ fn copy_file(src: &Path, dst: &Path, buf: &mut [u8], sh: &Shared, mut on_bytes: 
 }
 
 fn split_wim(f: &FileEntry, dest_root: &Path, sh: &Shared, done_before: u64, total_bytes: u64) -> Result<()> {
+    check_cancel(sh)?;
+    let _non_cancelable = NonCancelable(sh);
+    sh.set_cancelable(false);
     let dest_dir = dest_root.join("sources");
     let swm = dest_dir.join("install.swm");
     let result = std::thread::scope(|s| {
@@ -576,10 +734,26 @@ fn inject_inner(o: &InjectOptions, sh: &Shared) -> Result<Finished> {
     sh.set("正在写入应答文件", 0.6, "");
     let old = root.join("autounattend.xml");
     if old.exists() {
-        let bak = root.join("autounattend.xml.rboot-bak");
-        let _ = fs::remove_file(&bak);
-        fs::rename(&old, &bak).map_err(|e| format!("无法备份原有的 autounattend.xml：{e}"))?;
-        sh.log("原有的 autounattend.xml 已备份为 autounattend.xml.rboot-bak");
+        let rboot_generated = fs::read_to_string(&old).map(|s| s.contains("由 RBoot 生成")).unwrap_or(false);
+        if rboot_generated {
+            // 这是之前 RBoot 写入的应答文件；不拿它覆盖用户原始备份。
+            let _ = fs::remove_file(&old);
+        } else {
+            let mut idx = 0u32;
+            let bak = loop {
+                let name = if idx == 0 { "autounattend.xml.rboot-bak".to_string() } else { format!("autounattend.xml.rboot-bak.{idx}") };
+                let p = root.join(name);
+                if !p.exists() {
+                    break p;
+                }
+                idx += 1;
+                if idx > 100 {
+                    return Err("无法为原有的 autounattend.xml 找到可用的备份文件名".into());
+                }
+            };
+            fs::rename(&old, &bak).map_err(|e| format!("无法备份原有的 autounattend.xml：{e}"))?;
+            sh.log(&format!("原有的 autounattend.xml 已备份为 {}", bak.file_name().unwrap_or_default().to_string_lossy()));
+        }
     }
     write_unattend(&cfg, &root, sh)?;
     flush_volume(&o.drive_root);
@@ -605,6 +779,7 @@ mod tests {
         let unattend = if std::env::var("RBOOT_TEST_UNATTEND").as_deref() == Ok("1") {
             let s = crate::diskinfo::system_disk().expect("system disk");
             let mut c = UnattendConfig::new(crate::diskinfo::is_uefi(), s.disk.number, s.layout.disk_id.clone());
+            c.disk_size = s.disk.size;
             c.user_name = "RBootTest".into();
             c.password = "p&ss<1>".into();
             c.computer_name = Some("RBOOT-PC".into());
@@ -641,6 +816,7 @@ mod tests {
         let drive = info.drive.clone().unwrap();
         let s = crate::diskinfo::system_disk().expect("system disk");
         let mut cfg = UnattendConfig::new(crate::diskinfo::is_uefi(), s.disk.number, s.layout.disk_id.clone());
+        cfg.disk_size = s.disk.size;
         cfg.user_name = "InjectTest".into();
         cfg.hide_shortcut_arrow = std::env::var("RBOOT_TEST_TWEAKS").is_ok();
         cfg.show_ext_hidden = std::env::var("RBOOT_TEST_TWEAKS").is_ok();

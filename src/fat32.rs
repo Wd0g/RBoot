@@ -32,7 +32,9 @@ pub struct Layout {
 }
 
 const NUM_FATS: u32 = 2;
-const MIN_CLUSTERS: u32 = 65525;
+/// Windows 文档要求 FAT32 卷至少有 65,527 簇（"A FAT32 volume must have at least 65,527 clusters"）。
+/// 采用 65,525 会让 65,525/65,526 簇的边界卷可能被 Windows 当作 FAT16 或拒绝挂载。
+const MIN_CLUSTERS: u32 = 65527;
 const MAX_CLUSTERS: u32 = 0x0FFF_FFF5;
 const ALIGN_BYTES: u64 = 1024 * 1024;
 
@@ -44,8 +46,10 @@ pub fn cluster_bytes_for(total_bytes: u64) -> u32 {
         b if b <= 8 * GB => 4096,
         b if b <= 16 * GB => 8192,
         b if b <= 32 * GB => 16384,
-        b if b <= 2048 * GB => 32768,
-        _ => 65536,
+        // 首选 32KB 簇（Microsoft 建议 FAT32 最大推荐簇大小为 32KB）。512e 下 FAT32 最多约 2TiB，
+        // 4Kn 下 3–8TB 也用 32KB；只有 > 约 8.8TB（8.0TiB）的 4Kn 卷才会在 plan() 中因超过
+        // MAX_CLUSTERS 自动升到 64KB 簇。
+        _ => 32768,
     }
 }
 
@@ -113,13 +117,29 @@ pub fn sanitize_label(label: &str) -> String {
         .map(|c| c.to_ascii_uppercase())
         .take(11)
         .collect();
-    s.trim_end().to_string()
+    s.trim().to_string()
 }
 
 fn label_bytes(label: &str) -> [u8; 11] {
-    let mut out = [b' '; 11];
     let l = sanitize_label(label);
-    let l = if l.is_empty() { "NO NAME".to_string() } else { l };
+    if l.is_empty() {
+        // BPB 中用 "NO NAME" 表示无卷标（与 Windows 约定一致）。
+        let mut out = [b' '; 11];
+        out[..7].copy_from_slice(b"NO NAME");
+        out
+    } else {
+        padded_label(&l)
+    }
+}
+
+/// 根目录卷标项：空卷标时返回 None（不能写 `NO NAME`，否则 Windows 会把 "NO NAME" 当成真实卷标）。
+fn root_label_bytes(label: &str) -> Option<[u8; 11]> {
+    let l = sanitize_label(label);
+    if l.is_empty() { None } else { Some(padded_label(&l)) }
+}
+
+fn padded_label(l: &str) -> [u8; 11] {
+    let mut out = [b' '; 11];
     for (i, b) in l.bytes().take(11).enumerate() {
         out[i] = b;
     }
@@ -173,12 +193,21 @@ pub fn fsinfo_sector(p: &Params, l: &Layout) -> Vec<u8> {
     b
 }
 
-fn write_zeros<S: SectorSink>(sink: &mut S, first: u64, count: u64, sector_size: u32) -> Result<()> {
+fn write_zeros<S: SectorSink>(
+    sink: &mut S,
+    first: u64,
+    count: u64,
+    sector_size: u32,
+    cancel: &mut impl FnMut() -> bool,
+) -> Result<()> {
     const CHUNK_BYTES: u64 = 4 * 1024 * 1024;
     let per = (CHUNK_BYTES / sector_size as u64).max(1);
     let zero = vec![0u8; (per * sector_size as u64) as usize];
     let mut done = 0u64;
     while done < count {
+        if cancel() {
+            return Err("操作已取消：格式化已中断，分区可能处于 RAW 或部分格式化状态，请重新格式化。".into());
+        }
         let n = per.min(count - done);
         sink.write_sectors(first + done, &zero[..(n * sector_size as u64) as usize])?;
         done += n;
@@ -186,21 +215,55 @@ fn write_zeros<S: SectorSink>(sink: &mut S, first: u64, count: u64, sector_size:
     Ok(())
 }
 
-/// 完整写出一个空 FAT32 文件系统，返回布局。
+/// 完整写出一个空 FAT32 文件系统（快速格式化：只清除文件系统元数据），返回布局。
+#[allow(dead_code)] // 兼容旧调用/单测；生产路径使用 format_ex / format_with_progress。
 pub fn format<S: SectorSink>(sink: &mut S, p: &Params, mut progress: impl FnMut(f32)) -> Result<Layout> {
+    format_ex(sink, p, true, || false, &mut progress)
+}
+
+/// 写出一个空 FAT32 文件系统，返回布局。
+///
+/// - `quick = true`：只清零保留区、两份 FAT 与根目录簇（元数据），与旧行为一致；
+/// - `quick = false`：先清零整个分区（数据区 + 元数据），再写入文件系统结构；
+/// - `cancel`：在清零过程中定期检查，返回 true 时中止并返回明确错误（磁盘可能已被部分清除）。
+pub fn format_ex<S: SectorSink>(
+    sink: &mut S,
+    p: &Params,
+    quick: bool,
+    mut cancel: impl FnMut() -> bool,
+    mut progress: impl FnMut(f32),
+) -> Result<Layout> {
     let l = plan(p)?;
     let ss = p.sector_size;
     let sz = ss as u64;
+    progress(0.0);
 
-    // 1) 清零保留区 + 两份 FAT + 根目录簇
-    let meta_sectors = l.data_start as u64 + l.sectors_per_cluster as u64;
-    let step = (meta_sectors / 20).max(1);
-    let mut pos = 0u64;
-    while pos < meta_sectors {
-        let n = step.min(meta_sectors - pos);
-        write_zeros(sink, pos, n, ss)?;
-        pos += n;
-        progress(pos as f32 / meta_sectors as f32 * 0.9);
+    // 1) 清零：快速格式化只清元数据；完整格式化清零整个分区。
+    if quick {
+        // 保留区 + 两份 FAT + 根目录簇
+        let meta_sectors = l.data_start as u64 + l.sectors_per_cluster as u64;
+        let step = (meta_sectors / 20).max(1);
+        let mut pos = 0u64;
+        while pos < meta_sectors {
+            let n = step.min(meta_sectors - pos);
+            write_zeros(sink, pos, n, ss, &mut cancel)?;
+            pos += n;
+            progress(pos as f32 / meta_sectors as f32 * 0.9);
+        }
+    } else {
+        // 完整格式化：清零整个分区（数据区 + 元数据），每 4MiB 检查一次取消。
+        let chunk = (4 * 1024 * 1024 / sz).max(1);
+        let zero = vec![0u8; (chunk * sz) as usize];
+        let mut done = 0u64;
+        while done < p.total_sectors {
+            if cancel() {
+                return Err("操作已取消：完整格式化已中断，分区可能仅被部分清除，请重新格式化。".into());
+            }
+            let n = chunk.min(p.total_sectors - done);
+            sink.write_sectors(done, &zero[..(n * sz) as usize])?;
+            done += n;
+            progress(done as f32 / p.total_sectors as f32 * 0.9);
+        }
     }
 
     // 2) 引导扇区、FSInfo 及其备份
@@ -219,13 +282,14 @@ pub fn format<S: SectorSink>(sink: &mut S, p: &Params, mut progress: impl FnMut(
     sink.write_sectors(l.reserved_sectors as u64, &fat0)?;
     sink.write_sectors((l.reserved_sectors + l.fat_sectors) as u64, &fat0)?;
 
-    // 4) 根目录首个簇：卷标目录项
+    // 4) 根目录首个簇：仅当卷标非空时写入卷标目录项（空卷标保持 0x00 结束标记）
     let mut root = vec![0u8; ss as usize];
-    root[0..11].copy_from_slice(&label_bytes(&p.label));
-    root[11] = 0x08;
+    if let Some(lbl) = root_label_bytes(&p.label) {
+        root[0..11].copy_from_slice(&lbl);
+        root[11] = 0x08;
+    }
     sink.write_sectors(l.data_start as u64, &root)?;
 
-    let _ = sz;
     progress(1.0);
     Ok(l)
 }
@@ -271,6 +335,30 @@ mod tests {
     }
 
     #[test]
+    fn min_clusters_boundary_matches_windows_docs() {
+        // 512e、1MiB 起始：65,525 / 65,526 簇的边界卷（约 34.1MiB）必须被拒绝，65,527 簇才接受。
+        assert!(plan(&params(67_573, 512, 2048)).is_err());
+        assert!(plan(&params(67_574, 512, 2048)).is_err());
+        let l = plan(&params(67_575, 512, 2048)).unwrap();
+        assert_eq!(l.clusters, MIN_CLUSTERS);
+        assert_eq!(l.clusters, 65_527);
+    }
+
+    #[test]
+    fn four_kn_large_volumes_prefer_32k_clusters() {
+        // 4Kn 3TB/8TB 使用 32KB 簇；只有超过约 8.8TB 才会升到 64KB 簇（而不是按 2TiB 字节阈值直接跳到 64KB）。
+        for (gb, expect_spc) in [(3000u64, 8u32), (8000, 8), (16000, 16)] {
+            let ss = 4096u32;
+            let total = gb * 1000 * 1000 * 1000 / ss as u64;
+            let p = params(total, ss, 256);
+            let l = plan(&p).unwrap();
+            assert_eq!(l.sectors_per_cluster, expect_spc, "{gb}GB 4Kn");
+            assert!(l.clusters >= MIN_CLUSTERS && l.clusters <= MAX_CLUSTERS, "{gb}GB clusters={}", l.clusters);
+            assert_eq!((p.hidden_sectors as u64 + l.data_start as u64) * ss as u64 % ALIGN_BYTES, 0, "{gb}GB 4Kn aligned");
+        }
+    }
+
+    #[test]
     fn format_writes_valid_structures() {
         let total = 64 * 1024 * 1024 / 512; // 64MiB 镜像，簇 512B
         let mut sink = MemSink { data: vec![0xAA; total as usize * 512], ss: 512 };
@@ -298,8 +386,49 @@ mod tests {
     }
 
     #[test]
+    fn empty_label_keeps_root_entry_empty_but_bpb_no_name() {
+        let total = 64 * 1024 * 1024 / 512;
+        let mut sink = MemSink { data: vec![0xAA; total as usize * 512], ss: 512 };
+        let p = Params { total_sectors: total, sector_size: 512, hidden_sectors: 2048, label: String::new(), volume_id: 0x1234_5678 };
+        let l = format(&mut sink, &p, |_| {}).unwrap();
+        let d = &sink.data;
+        // BPB 卷标为 "NO NAME"（无卷标约定）
+        assert_eq!(&d[71..82], b"NO NAME    ");
+        // 根目录不应出现真实的 "NO NAME" 卷标项：首个目录项保持 0x00 结束标记
+        let r = l.data_start as usize * 512;
+        assert_eq!(d[r], 0x00);
+        assert!(d[r..r + 512 * l.sectors_per_cluster as usize].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn full_format_clears_whole_partition() {
+        let total = 64 * 1024 * 1024 / 512;
+        let mut sink = MemSink { data: vec![0xAA; total as usize * 512], ss: 512 };
+        let p = params(total, 512, 2048);
+        let l = format_ex(&mut sink, &p, false, || false, |_| {}).unwrap();
+        let d = &sink.data;
+        assert_eq!(&d[510..512], &[0x55, 0xAA]);
+        assert_eq!(&d[71..82], b"WIN_USB    ");
+        // 数据区（元数据之后）也必须被完整清零
+        let after_meta = (l.data_start as usize + l.sectors_per_cluster as usize) * 512;
+        assert!(d[after_meta..].iter().all(|&b| b == 0), "full format must clear data area");
+    }
+
+    #[test]
+    fn cancelled_format_reports_explicit_error() {
+        let total = 64 * 1024 * 1024 / 512;
+        let mut sink = MemSink { data: vec![0xAA; total as usize * 512], ss: 512 };
+        let p = params(total, 512, 2048);
+        let e = format_ex(&mut sink, &p, false, || true, |_| {}).unwrap_err();
+        assert!(e.contains("取消"), "unexpected error: {e}");
+        let e = format_ex(&mut sink, &p, true, || true, |_| {}).unwrap_err();
+        assert!(e.contains("取消"), "unexpected error: {e}");
+    }
+
+    #[test]
     fn label_sanitizing() {
         assert_eq!(sanitize_label("my usb*disk.v1"), "MY USBDISKV");
         assert_eq!(sanitize_label("中文"), "");
+        assert_eq!(sanitize_label("  win  "), "WIN");
     }
 }

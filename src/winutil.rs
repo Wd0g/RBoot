@@ -5,12 +5,13 @@ use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;
 use std::ptr;
 
-use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, SetLastError};
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, SetFilePointerEx, WriteFile, FILE_BEGIN,
     FlushFileBuffers,
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
+use windows_sys::Win32::System::Threading::CreateMutexW;
 
 pub type Result<T> = std::result::Result<T, String>;
 
@@ -180,7 +181,7 @@ pub fn is_elevated() -> bool {
 pub fn relaunch_as_admin() -> bool {
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     let Ok(exe) = std::env::current_exe() else { return false };
-    let args: Vec<String> = std::env::args().skip(1).map(|a| format!("\"{a}\"")).collect();
+    let args: Vec<String> = std::env::args_os().skip(1).map(|a| quote_arg(&a.to_string_lossy())).collect();
     let rc = unsafe {
         ShellExecuteW(
             ptr::null_mut(),
@@ -192,6 +193,63 @@ pub fn relaunch_as_admin() -> bool {
         )
     };
     rc as usize > 32
+}
+
+/// 按 Windows CommandLineToArgvW 规则给一个参数加引号，避免参数内的引号/反斜杠破坏命令边界。
+fn quote_arg(a: &str) -> String {
+    if a.is_empty() {
+        return "\"\"".into();
+    }
+    let mut out = String::from("\"");
+    let mut backslashes = 0usize;
+    for ch in a.chars() {
+        match ch {
+            '\\' => backslashes += 1,
+            '"' => {
+                out.extend(std::iter::repeat_n('\\', backslashes * 2 + 1));
+                out.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                out.extend(std::iter::repeat_n('\\', backslashes));
+                backslashes = 0;
+                out.push(ch);
+            }
+        }
+    }
+    out.extend(std::iter::repeat_n('\\', backslashes * 2));
+    out.push('"');
+    out
+}
+
+/// 进程单实例锁。使用当前会话命名空间（`Local\\`），不同会话可各运行一份。
+///
+/// 第二个实例拿到 `ERROR_ALREADY_EXISTS` 时立即返回 Err；调用方应保留返回的 Handle
+/// 直到进程退出，否则锁会被提前释放。这样两个 RBoot 实例不会互相清理 BootNext、
+/// 覆盖启动项或争用同一个写入令牌。
+pub fn acquire_single_instance() -> Result<Handle> {
+    // 调试版允许用一个独立的测试互斥量做 UI 冒烟，避免与用户正在运行的正式实例冲突；
+    // 发布版始终使用正式名称。
+    #[cfg(debug_assertions)]
+    let name_str = if std::env::var_os("RBOOT_TEST_INSTANCE").is_some() {
+        "Local\\RBoot.SingleInstance.Test".to_string()
+    } else {
+        "Local\\RBoot.SingleInstance.7c1f2e4a".to_string()
+    };
+    #[cfg(not(debug_assertions))]
+    let name_str = "Local\\RBoot.SingleInstance.7c1f2e4a".to_string();
+    let name = wide(&name_str);
+    unsafe { SetLastError(0) };
+    let h = unsafe { CreateMutexW(ptr::null(), 1, name.as_ptr()) };
+    if h.is_null() {
+        return Err(last_error("无法创建 RBoot 单实例锁"));
+    }
+    let already = std::io::Error::last_os_error().raw_os_error() == Some(183);
+    if already {
+        unsafe { CloseHandle(h) };
+        return Err("RBoot 已在运行，请先关闭已有窗口。".into());
+    }
+    Ok(Handle(h))
 }
 /// 只从 System32 加载系统 DLL（防止管理员权限下被同目录的同名 DLL 劫持）。
 pub fn load_system_library(name: &str) -> windows_sys::Win32::Foundation::HMODULE {

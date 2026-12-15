@@ -10,7 +10,7 @@ use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
 use windows_sys::Win32::Storage::Vhd::{
     ATTACH_VIRTUAL_DISK_FLAG_READ_ONLY, ATTACH_VIRTUAL_DISK_PARAMETERS, AttachVirtualDisk, DetachVirtualDisk,
     GetVirtualDiskPhysicalPath, OPEN_VIRTUAL_DISK_FLAG_NONE, OPEN_VIRTUAL_DISK_PARAMETERS, OpenVirtualDisk,
-    VIRTUAL_DISK_ACCESS_ATTACH_RO, VIRTUAL_DISK_ACCESS_GET_INFO, VIRTUAL_STORAGE_TYPE,
+    VIRTUAL_DISK_ACCESS_ATTACH_RO, VIRTUAL_DISK_ACCESS_DETACH, VIRTUAL_DISK_ACCESS_GET_INFO, VIRTUAL_STORAGE_TYPE,
     VIRTUAL_STORAGE_TYPE_DEVICE_ISO, VIRTUAL_STORAGE_TYPE_VENDOR_MICROSOFT,
 };
 use windows_sys::Win32::System::Ioctl::{IOCTL_STORAGE_GET_DEVICE_NUMBER, STORAGE_DEVICE_NUMBER};
@@ -30,9 +30,26 @@ unsafe impl Send for MountedIso {}
 impl Drop for MountedIso {
     fn drop(&mut self) {
         unsafe {
-            DetachVirtualDisk(self.handle, 0, 0);
+            // 显式卸载要求句柄以 VIRTUAL_DISK_ACCESS_DETACH 打开（见 `mount` 的访问掩码）。
+            // 即使这里失败，因为挂载时未设置 PERMANENT_LIFETIME，CloseHandle 仍会触发隐式自动卸载；
+            // 因此无论 Detach 结果如何都必须 CloseHandle，且不要在 Drop 中 panic。
+            let rc = DetachVirtualDisk(self.handle, 0, 0);
+            if rc != 0 {
+                eprintln!("DetachVirtualDisk 失败（错误码 {rc}），将由关闭句柄触发自动卸载");
+            }
             CloseHandle(self.handle);
         }
+    }
+}
+
+/// 常见 Win32 错误码的补充说明（ISO 位于压缩/EFS 卷、非管理员等情况对用户不直观）。
+fn error_hint(rc: u32) -> &'static str {
+    match rc {
+        2 => "（找不到文件）",
+        5 => "（拒绝访问：挂载 ISO 通常需要管理员权限，请以管理员身份运行）",
+        32 => "（文件被其它程序占用）",
+        87 => "（参数错误：常见于 ISO 位于压缩/EFS 卷、文件损坏或不是受支持的 ISO/UDF 格式）",
+        _ => "",
     }
 }
 
@@ -58,14 +75,14 @@ pub fn mount(iso: &Path) -> Result<MountedIso> {
         OpenVirtualDisk(
             &vst,
             path.as_ptr(),
-            VIRTUAL_DISK_ACCESS_ATTACH_RO | VIRTUAL_DISK_ACCESS_GET_INFO,
+            VIRTUAL_DISK_ACCESS_ATTACH_RO | VIRTUAL_DISK_ACCESS_GET_INFO | VIRTUAL_DISK_ACCESS_DETACH,
             OPEN_VIRTUAL_DISK_FLAG_NONE,
             &open_params,
             &mut handle,
         )
     };
     if rc != 0 {
-        return Err(format!("无法打开 ISO 镜像（错误码 {rc}），请确认文件有效且未被占用"));
+        return Err(format!("无法打开 ISO 镜像（错误码 {rc}）{}，请确认文件有效且未被占用", error_hint(rc)));
     }
 
     let mut attach: ATTACH_VIRTUAL_DISK_PARAMETERS = unsafe { zeroed() };
@@ -75,7 +92,7 @@ pub fn mount(iso: &Path) -> Result<MountedIso> {
     };
     if rc != 0 {
         unsafe { CloseHandle(handle) };
-        return Err(format!("无法挂载 ISO 镜像（错误码 {rc}）"));
+        return Err(format!("无法挂载 ISO 镜像（错误码 {rc}）{}", error_hint(rc)));
     }
     let mounted = MountedIso { handle, root: String::new() };
 
@@ -84,7 +101,7 @@ pub fn mount(iso: &Path) -> Result<MountedIso> {
     let mut size = (buf.len() * 2) as u32;
     let rc = unsafe { GetVirtualDiskPhysicalPath(handle, &mut size, buf.as_mut_ptr()) };
     if rc != 0 {
-        return Err(format!("无法获取镜像设备路径（错误码 {rc}）"));
+        return Err(format!("无法获取镜像设备路径（错误码 {rc}）{}", error_hint(rc)));
     }
     let phys = from_wide(&buf);
     let target = device_number(&phys).ok_or("无法识别已挂载的镜像设备")?;

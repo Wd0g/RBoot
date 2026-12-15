@@ -4,13 +4,15 @@
 //!       → ③ 用户明确确认后：写入一次性 UEFI 启动项并倒计时重启 → U 盘引导 → 守卫核对磁盘身份 → 清盘重装。
 //! 页面分为三个标签：镜像 / 磁盘与分区 / 系统设置（分区编辑器见 `layout_editor.rs`）。
 
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement, Styled, Subscription,
+    AnyElement, Context, Div, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement, Styled, Subscription,
     Window, div, prelude::*, px,
 };
 use gpuikit::elements::checkbox::{Checkbox, checkbox};
+use gpuikit::elements::button::button;
 use gpuikit::elements::dialog::{DialogState, dialog};
 use gpuikit::elements::select::{SelectState, select};
 use gpuikit::elements::slider::{Slider, SliderChanged, slider};
@@ -35,9 +37,18 @@ use crate::widgets::*;
 const LANGS: [(&str, &str); 4] = [("zh-CN", "简体中文 (zh-CN)"), ("zh-TW", "繁體中文 (zh-TW)"), ("en-US", "English (en-US)"), ("ja-JP", "日本語 (ja-JP)")];
 const COUNTDOWN_SECS: u64 = 20;
 
+/// UEFI 自动引导要求该卷是 FAT 且含 \EFI\BOOT\boot*.efi；否则只能手动选 U 盘启动。
+fn auto_boot_ready(drive: &str) -> bool {
+    diskinfo::is_uefi()
+        && diskinfo::volume_fs(drive).is_some_and(|fs| fs.to_ascii_uppercase().starts_with("FAT"))
+        && writer::has_efi_boot(Path::new(drive))
+}
+
 pub(super) struct Ready {
     pub drive: String,
     pub usb_name: String,
+    /// 制作/写入时选中的 U 盘快照（序列号/容量/总线/磁盘号）；重启前复核，防止换盘。
+    pub usb: Option<crate::usb::UsbDisk>,
     pub sys_no: u32,
     pub sys_id: String,
     pub sys_name: String,
@@ -45,11 +56,15 @@ pub(super) struct Ready {
     pub layout_text: String,
     /// 制作时的设置指纹：之后设置若被修改，说明 U 盘上的应答文件已过期
     pub fingerprint: String,
+    /// 制作完成时记录的警告（例如 Legacy BIOS 引导码写入失败、已有盘不支持 UEFI 自动引导）
+    pub warnings: Vec<String>,
+    /// 主板 UEFI 且 U 盘为 FAT 并含 \EFI\BOOT\boot*.efi 时才自动写 BootNext
+    pub auto_boot: bool,
 }
 
 pub(crate) enum RebootPhase {
     Idle,
-    Counting { ends: Instant, slot: Option<u16> },
+    Counting { ends: Instant, slot: Option<u16>, watcher: Option<reboot::CommitWatcher>, drive: String },
     Failed(String),
 }
 
@@ -145,14 +160,14 @@ impl ReinstallState {
         });
         let pass = cx.new(InputState::new_singleline);
         let pc = cx.new(InputState::new_singleline);
-        let bypass = cx.new(|_| checkbox("re-bypass", true).label("绕过 Win11 的 TPM / 安全启动 / 内存 / CPU 检查"));
-        let skipnet = cx.new(|_| checkbox("re-skipnet", true).label("跳过联网与微软账户（创建本地账户）"));
+        let bypass = cx.new(|_| checkbox("re-bypass", true).label("绕过 Win11 的 TPM / 安全启动 / CPU 检查"));
+        let skipnet = cx.new(|_| checkbox("re-skipnet", true).label("跳过联网与微软账户（本地账户）"));
         let hide_arrow = cx.new(|_| checkbox("re-hide-arrow", false).label("删除桌面快捷方式左下角的小箭头"));
         let show_ext = cx.new(|_| checkbox("re-show-ext", false).label("显示文件扩展名与隐藏文件"));
         let ack = cx.new(|_| checkbox("re-ack", false));
 
         let size_group = cx.new(|_| {
-            toggle_group("re-size-mode", vec![toggle_option(SizeMode::Full, "系统分区占满整盘"), toggle_option(SizeMode::Custom, "自定义分区（可添加多个）")])
+            toggle_group("re-size-mode", vec![toggle_option(SizeMode::Full, "整块盘只留 C:"), toggle_option(SizeMode::Custom, "分一个 D: 存数据")])
                 .selected_value(SizeMode::Full)
         });
         subs.push(cx.subscribe(&size_group, |this, _, ev: &ToggleGroupChanged<SizeMode>, cx| {
@@ -168,7 +183,7 @@ impl ReinstallState {
             }
         }));
         let usb_group = cx.new(|_| {
-            toggle_group("re-usb-src", vec![toggle_option(UsbSource::New, "制作新的重装 U 盘（清空 U 盘）"), toggle_option(UsbSource::Existing, "使用已有的 Windows 启动 U 盘（不清空）")])
+            toggle_group("re-usb-src", vec![toggle_option(UsbSource::New, "新做一个（会清空 U 盘）"), toggle_option(UsbSource::Existing, "使用已有启动盘（不清空）")])
                 .selected_value(UsbSource::New)
         });
         subs.push(cx.subscribe(&usb_group, |this, _, ev: &ToggleGroupChanged<UsbSource>, cx| {
@@ -222,7 +237,7 @@ impl ReinstallState {
         let disk_mb = s.disk.size / (1024 * 1024);
         let overhead = unattend::overhead_mb(diskinfo::is_uefi());
         let min_gb = (unattend::MIN_SYSTEM_MB / 1024) as f32;
-        let max_gb = ((disk_mb.saturating_sub(overhead + unattend::TAIL_MARGIN_MB)) / 1024) as f32;
+        let max_gb = ((disk_mb.saturating_sub(overhead + unattend::RECOVERY_MB + unattend::TAIL_MARGIN_MB)) / 1024) as f32;
         if max_gb > min_gb {
             let value = if self.sys_gb >= min_gb && self.sys_gb <= max_gb { self.sys_gb } else { (max_gb / 2.0).round().clamp(min_gb, max_gb) };
             self.sys_gb = value;
@@ -249,18 +264,42 @@ impl ReinstallState {
         self.sys.as_ref().and_then(|r| r.as_ref().ok())
     }
 
-    pub(super) fn on_prepared(&mut self, drive: String, usb_name: Option<String>, layout_text: String, fingerprint: String, cx: &mut Context<RBoot>) {
-        self.sys = Some(diskinfo::system_disk());
-        if let Some(s) = self.sys_ok() {
+    pub(super) fn on_prepared(
+        &mut self,
+        drive: String,
+        usb: Option<crate::usb::UsbDisk>,
+        usb_name: Option<String>,
+        layout_text: String,
+        fingerprint: String,
+        warnings: Vec<String>,
+        cx: &mut Context<RBoot>,
+    ) {
+        // 不再在这里重读 system_disk：Ready 的基线必须是生成 cfg 时使用的快照，否则制作期间
+        // 磁盘号/DiskID 变化会被新快照掩盖，导致守卫与重启前复核基准不一致。
+        let sys_snapshot = self.sys_ok().map(|s| (s.disk.number, s.layout.disk_id.clone(), s.disk.display_name()));
+        if let Some((sys_no, sys_id, sys_name)) = sys_snapshot {
+            let auto_boot = auto_boot_ready(&drive);
+            let mut warnings = warnings;
+            if diskinfo::is_uefi() && !auto_boot {
+                warnings.push("UEFI 下该 U 盘不是 FAT 或缺少 \\EFI\\BOOT 启动文件，无法自动设置一次性启动项；多数固件也无法从 NTFS 启动 Windows 安装介质，请先确认可手动引导。".into());
+            }
+            if !auto_boot {
+                warnings.push("手动引导模式：重启后请立即在启动菜单中选择该 U 盘；若错过而进入原系统，请重新写入应答文件或删除 U 盘 rboot\\armed.flag 与 commit.flag 后再使用。".into());
+            }
             self.ready = Some(Ready {
                 drive,
                 usb_name: usb_name.unwrap_or_default(),
-                sys_no: s.disk.number,
-                sys_id: s.layout.disk_id.clone(),
-                sys_name: s.disk.display_name(),
+                usb,
+                sys_no,
+                sys_id,
+                sys_name,
                 layout_text,
                 fingerprint,
+                warnings,
+                auto_boot,
             });
+        } else {
+            self.ready = None;
         }
         self.reboot = RebootPhase::Idle;
         self.ack.update(cx, |a, cx| a.set_checked(false, cx));
@@ -273,11 +312,14 @@ impl ReinstallState {
             self.ready = Some(Ready {
                 drive: "F:\\".into(),
                 usb_name: "VendorC ProductCode".into(),
+                usb: None,
                 sys_no: s.disk.number,
                 sys_id: s.layout.disk_id.clone(),
                 sys_name: s.disk.display_name(),
                 layout_text,
                 fingerprint,
+                warnings: Vec::new(),
+                auto_boot: false,
             });
         }
     }
@@ -290,84 +332,173 @@ impl ReinstallState {
 
     /// 返回 true 表示界面需要刷新（倒计时中）。
     pub(super) fn tick(&mut self) -> bool {
-        matches!(self.reboot, RebootPhase::Counting { .. })
+        let mut changed = false;
+        let mut cleanup: Option<(Option<u16>, String)> = None;
+        if let RebootPhase::Counting { ends, slot, watcher, drive } = &mut self.reboot {
+            if Instant::now() >= *ends + Duration::from_secs(5) && !reboot::CommitWatcher::committed() {
+                if let Some(mut w) = watcher.take() {
+                    w.stop();
+                }
+                cleanup = Some((*slot, drive.clone()));
+            }
+        }
+        if let Some((slot, drive)) = cleanup {
+            let mut problems = Vec::new();
+            if let Some(s) = slot {
+                if let Err(e) = reboot::disarm(s) {
+                    problems.push(e);
+                }
+            }
+            if let Err(e) = writer::disarm_usb_tokens(&drive) {
+                problems.push(e);
+            }
+            self.reboot = RebootPhase::Failed(if problems.is_empty() {
+                "关机未发生或已被取消；已自动撤销启动项和 U 盘令牌。".into()
+            } else {
+                format!(
+                    "关机未发生或已被取消，但撤销未完全成功：{}。请不要手动引导该 U 盘；请重新写入 U 盘，或删除 U 盘上的 rboot\\armed.flag 与 commit.flag。",
+                    problems.join("；")
+                )
+            });
+            changed = true;
+        }
+        changed || matches!(self.reboot, RebootPhase::Counting { .. })
     }
 }
-impl RBoot {
-    // ------------------------------------------------------------ 侧边栏
 
-    pub(crate) fn render_reinstall_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
-        let list = self.usb_list(cx);
-        let mut footer = v_stack().gap(px(8.)).p(px(16.)).border_t_1().border_color(c(pal::BORDER_SOFT)).child(
-            h_stack().items_center().gap(px(6.)).child(icon(Icons::exclamation_triangle(), 13., pal::ERROR)).child(
-                div().text_size(px(11.)).font_weight(FontWeight::BOLD).text_color(c(pal::ERROR)).child("将被完全清空的系统盘"),
-            ),
-        );
-        footer = match &self.re.sys {
-            Some(Ok(s)) => {
-                let name = format!("{} {}", s.disk.vendor, s.disk.product);
-                footer
-                    .child(div().truncate().font_weight(FontWeight::MEDIUM).text_color(c(pal::FG_BRIGHT)).child(name.trim().to_string()))
-                    .child(
-                        h_stack()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(chip(human_size(s.disk.size), pal::FG_BRIGHT, 0x4d4d4d))
-                            .child(chip(diskinfo::bus_name(s.bus), pal::FG_BRIGHT, 0x6a4c93))
-                            .child(div().text_size(px(12.)).text_color(c(pal::FG_MUTED)).child(format!("磁盘 {}", s.disk.number))),
-                    )
+impl RBoot {
+    /// 第一步（安装盘）还缺什么；只看内容，不带管理员/保护阻断（由页面顶部提示统一说明）。
+    fn image_step_missing(&self) -> Option<&'static str> {
+        if !self.elevated {
+            return Some("管理员权限");
+        }
+        if usb::protection_error().is_some() {
+            return Some("写入已禁用（无法确认受保护磁盘）");
+        }
+        if self.re.use_existing {
+            if self.selected_disk_info().is_none() {
+                return Some("选择已有的 Windows 启动 U 盘");
             }
-            Some(Err(e)) => footer.child(div().text_size(px(12.)).text_color(c(pal::WARNING)).child(e.clone())),
-            None => footer.child(div().text_size(px(12.)).text_color(c(pal::FG_MUTED)).child("正在读取…")),
-        };
-        let tool = icon_button("refresh-re", Icons::reload()).on_click(cx.listener(|this, _, _, cx| {
-            if !this.busy() {
-                this.refresh_disks_async(cx);
-                this.re.refresh_system_disk(cx);
+            match &self.re.existing {
+                Some(e) if e.ok => {}
+                Some(_) => return Some("所选 U 盘不是可用的 Windows 安装盘"),
+                None => return Some("正在检测所选 U 盘"),
             }
-        }));
-        self.sidebar_frame("目标 U 盘", tool.into_any_element(), list, footer.into_any_element()).into_any_element()
+            if self.existing_edition_problem().is_some() {
+                return Some("该启动盘中没有所选版本，请到“系统设置”更换");
+            }
+        } else {
+            if self.selected_disk_info().is_none() {
+                return Some("选择目标 U 盘");
+            }
+            if let Some(m) = self.image_missing() {
+                return Some(m);
+            }
+        }
+        None
     }
 
-    // ------------------------------------------------------------ 工作区
+    fn image_step_ok(&self) -> bool {
+        self.image_step_missing().is_none()
+    }
 
-    fn re_tab(&self, id: &'static str, label: &str, svg: gpui::Svg, tab: ReTab, state: Option<bool>, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
-        let active = self.re.tab == tab;
-        let fg = if active { pal::FG_BRIGHT } else { pal::FG_MUTED };
-        let mut t = div()
-            .id(id)
-            .h(px(36.))
-            .px(px(16.))
-            .flex()
+    fn layout_step_ok(&self, cx: &gpui::App) -> bool {
+        self.re.sys_ok().is_some() && self.layout_calc(cx).is_some_and(|c| c.error.is_none())
+    }
+
+    /// 三步向导的步骤条（不可点击；用底部“上一步/下一步”前进）。
+    fn re_step_bar(&self, _cx: &mut Context<Self>) -> Div {
+        let idx = match self.re.tab {
+            ReTab::Image => 1usize,
+            ReTab::Layout => 2,
+            ReTab::Settings => 3,
+        };
+        let item = |n: usize, label: &'static str| {
+            let done = n < idx;
+            let current = n == idx;
+            let (bg, fg, border) = if current {
+                (pal::ACCENT, pal::ON_ACCENT, pal::ACCENT)
+            } else if done {
+                (pal::SUCCESS_TINT, pal::SUCCESS, pal::SUCCESS_BORDER)
+            } else {
+                (pal::SURFACE, pal::FG_MUTED, pal::BORDER)
+            };
+            h_stack()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .w(px(22.))
+                        .h(px(22.))
+                        .flex_none()
+                        .rounded(px(11.))
+                        .bg(c(bg))
+                        .border_1()
+                        .border_color(c(border))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(c(fg))
+                        .child(if done { "✓".to_string() } else { n.to_string() }),
+                )
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .font_weight(if current { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                        .text_color(c(if current { pal::FG } else if done { pal::FG_MUTED } else { pal::FG_DISABLED }))
+                        .child(label),
+                )
+        };
+        let line = |done: bool| div().flex_1().h(px(1.)).bg(c(if done { pal::SUCCESS_BORDER } else { pal::BORDER_SOFT }));
+        h_stack()
+            .w_full()
             .items_center()
-            .gap(px(8.))
-            .cursor_pointer()
-            .border_t_2()
-            .border_color(if active { c(pal::ACCENT) } else { gpui::transparent_black() })
-            .bg(if active { c(pal::SIDEBAR) } else { c(pal::EDITOR) })
-            .text_color(c(fg))
-            .child(icon(svg, 14., fg))
-            .child(label.to_string());
-        // 完成状态：true = 就绪，false = 有问题
-        match state {
-            Some(true) => t = t.child(icon(Icons::check_circled(), 13., pal::SUCCESS)),
-            Some(false) => t = t.child(icon(Icons::exclamation_triangle(), 13., pal::WARNING)),
-            None => {}
-        }
-        if !active {
-            t = t.hover(|s| s.text_color(c(pal::FG_BRIGHT)).bg(c(pal::HOVER)));
-        }
-        t.on_click(cx.listener(move |this, _, _, cx| {
-            this.re.tab = tab;
-            this.content_scroll.reset();
-            cx.notify();
-        }))
+            .gap(px(10.))
+            .child(item(1, "安装盘"))
+            .child(line(idx > 1))
+            .child(item(2, "磁盘与分区"))
+            .child(line(idx > 2))
+            .child(item(3, "系统设置"))
     }
 
     /// 影响应答文件内容的全部设置的指纹。
     pub(crate) fn settings_fingerprint(&self, cx: &gpui::App) -> String {
+        let layout = match self.re.size_mode {
+            SizeMode::Full => format!("full|{}", self.re.sys_gb),
+            SizeMode::Custom => {
+                let mut s = format!("custom|{}", self.re.sys_gb);
+                for r in &self.re.rows {
+                    s.push_str(&format!(
+                        "|{}:{}:{}:{}",
+                        r.letter,
+                        r.fill,
+                        r.size.read(cx).content(),
+                        r.label.read(cx).content()
+                    ));
+                }
+                s
+            }
+        };
+        let source = format!(
+            "L|{}|{}",
+            self.iso_path.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
+            self.iso_size.unwrap_or(0)
+        );
+        let sys = match &self.re.sys {
+            Some(Ok(s)) => format!(
+                "{}|{}|{}|{}",
+                s.disk.number,
+                s.layout.disk_id,
+                s.disk.size,
+                self.re.current_edition.as_deref().unwrap_or_default()
+            ),
+            Some(Err(_)) => "err".to_string(),
+            None => "none".to_string(),
+        };
         format!(
-            "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+            "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
             self.re.edition_idx,
             self.re.lang_idx,
             self.re.user.read(cx).content(),
@@ -377,15 +508,30 @@ impl RBoot {
             self.re.skipnet.read(cx).is_checked(),
             self.re.hide_arrow.read(cx).is_checked(),
             self.re.show_ext.read(cx).is_checked(),
-            self.layout_text(cx),
-            self.selected_disk
-                .map(|n| n.to_string())
-                .unwrap_or_default()
+            layout,
+            source,
+            sys,
+            format!("{}|{}", diskinfo::is_uefi(), diskinfo::default_timezone()),
+            self.selected_disk.map(|n| n.to_string()).unwrap_or_default()
         )
     }
 
     fn render_settings_tab(&self, cx: &mut Context<Self>) -> AnyElement {
         let field = |label: &str, body: AnyElement| v_stack().flex_1().gap(px(6.)).child(field_label(label.to_string())).child(body);
+        let mismatch = self.re.current_edition.as_ref().and_then(|cur| {
+            let selected = Edition::ALL[self.re.edition_idx];
+            let exact = selected.edition_ids().iter().any(|id| id.eq_ignore_ascii_case(cur));
+            if exact {
+                None
+            } else {
+                let same = Edition::from_edition_id(cur) == Some(selected);
+                Some(if same {
+                    format!("当前系统是 {cur}（Home 子版本）；镜像若不含该子版本，重装后可能需要重新激活。")
+                } else {
+                    format!("当前系统是 {cur}；所选版本不同，重装后可能需要重新激活。")
+                })
+            }
+        });
         Self::panel()
             .gap(px(14.))
             .child(
@@ -394,20 +540,12 @@ impl RBoot {
                     .child(field("Windows 版本", self.re.edition_select.clone().into_any_element()))
                     .child(field("系统语言 / 输入法", self.re.lang_select.clone().into_any_element())),
             )
-            .children(self.re.current_edition.as_ref().map(|cur| {
-                let same = Edition::from_edition_id(cur) == Some(Edition::ALL[self.re.edition_idx]);
-                let (color, text) = if same {
-                    (pal::FG_MUTED, format!("当前系统版本：{cur}（与所选一致，联网后通常可自动激活）"))
-                } else {
-                    (pal::WARNING, format!("当前系统版本：{cur}。所选版本与当前不同：数字许可证只对原版本生效，重装后可能需要重新激活。"))
-                };
-                div().text_size(px(12.)).text_color(c(color)).child(text)
-            }))
+            .children(mismatch.map(|m| div().text_size(px(12.)).text_color(c(pal::WARNING)).child(m)))
             .child(
                 h_stack()
                     .gap_4()
                     .child(field("本地账户用户名", text_field(&self.re.user, cx).full_width(true).into_any_element()))
-                    .child(field("密码（可留空）", text_field(&self.re.pass, cx).full_width(true).into_any_element()))
+                    .child(field("密码（留空则不自动登录）", text_field(&self.re.pass, cx).full_width(true).into_any_element()))
                     .child(field("计算机名（留空自动生成）", text_field(&self.re.pc, cx).placeholder("例如 MY-PC").full_width(true).into_any_element())),
             )
             .child(h_stack().gap_6().child(self.re.bypass.clone()).child(self.re.skipnet.clone()))
@@ -415,96 +553,85 @@ impl RBoot {
             .child(
                 v_stack()
                     .gap(px(8.))
-                    .child(field_label("系统外观（安装完成后自动设置）"))
-                    .child(h_stack().gap_6().child(self.re.hide_arrow.clone()).child(self.re.show_ext.clone()))
-                    .child(div().text_size(px(12.)).text_color(c(pal::FG_MUTED)).child(
-                        "通过安装介质的 $OEM$\\SetupComplete.cmd（系统权限，首次登录前执行，对所有用户生效）与首次登录命令双重写入；\"隐藏文件\"指显示隐藏的文件和文件夹。",
-                    )),
+                    .child(field_label("系统外观（可选，安装完成后生效）"))
+                    .child(h_stack().gap_6().child(self.re.hide_arrow.clone()).child(self.re.show_ext.clone())),
             )
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(c(pal::FG_MUTED))
-                    .child("密码以明文写入 U 盘上的 autounattend.xml；安装进入新系统后该文件会被自动删除，以防再次清盘并清除明文密码。"),
-            )
+            .child(div().text_size(px(12.)).text_color(c(pal::FG_MUTED)).child("密码会以明文写入 U 盘；安装成功后会由首次登录清理。"))
             .into_any_element()
     }
 
     pub(crate) fn render_reinstall_content(&self, cx: &mut Context<Self>) -> AnyElement {
-        let muted = c(pal::FG_MUTED);
-        let sys_line: String = match self.re.sys_ok() {
-            Some(s) => format!("磁盘 {}（{} {}，{}）", s.disk.number, s.disk.vendor, s.disk.product, human_size(s.disk.size)),
-            None => "系统盘".into(),
+        if let Some(r) = &self.re.ready {
+            return self.render_ready_content(r, cx);
+        }
+        let mut col = v_stack()
+            .gap(px(20.))
+            .child(page_header("一键重装", "两步：先制作重装 U 盘（不动系统盘）；重启确认后才清空系统盘并安装。"));
+        if let Some(n) = self.write_notice(cx) {
+            col = col.child(n);
+        }
+
+        let sys_line = match &self.re.sys {
+            Some(Ok(s)) => format!("{}（含所有分区）", Self::disk_identity(&s.disk)),
+            Some(Err(_)) if !self.elevated => "无法确认系统盘（需要管理员权限）".to_string(),
+            Some(Err(_)) => "无法确认系统盘（写入已禁用）".to_string(),
+            None => "正在读取系统盘信息…".to_string(),
         };
-        let warn = h_stack()
-            .items_start()
-            .gap_3()
-            .p(px(10.))
-            .border_l_2()
-            .border_color(c(pal::ERROR))
-            .bg(c(0x3a1a17))
-            .child(div().pt(px(1.)).child(icon(Icons::exclamation_triangle(), 15., pal::ERROR)))
-            .child(
-                div().flex_1().min_w_0().text_size(px(12.)).text_color(c(pal::FG)).child(format!(
-                    "此功能会清空整块系统硬盘：重装时将抹掉 {sys_line} 上的所有分区（含 C 盘以外的数据盘分区）。其它硬盘不受影响。请先备份重要数据。"
-                )),
+        if self.re.tab != ReTab::Layout {
+            col = col.child(
+                v_stack()
+                    .gap(px(2.))
+                    .child(div().text_size(px(12.)).text_color(c(pal::FG_MUTED)).child("重启后将清空"))
+                    .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(c(pal::FG)).child(sys_line))
+                    .child(div().text_size(px(12.)).text_color(c(pal::FG_MUTED)).child("其它硬盘不受影响；现在只写 U 盘，不会改动系统盘。")),
             );
-
-        // 各标签的完成状态
-        let image_ok = if self.re.use_existing {
-            self.re.existing.as_ref().is_some_and(|e| e.ok) && self.existing_edition_problem().is_none() && self.selected_disk_info().is_some()
-        } else {
-            self.image_missing().is_none() && self.selected_disk_info().is_some()
-        };
-        let layout_ok = match self.layout_calc(cx) {
-            Some(calc) => calc.error.is_none(),
-            None => false,
-        };
-        let settings_ok = !self.re.user.read(cx).content().trim().is_empty();
-
-        let strip = h_stack()
-            .w_full()
-            .bg(c(pal::EDITOR))
-            .border_b_1()
-            .border_color(c(pal::BORDER_SOFT))
-            .child(self.re_tab("rt-image", "① 镜像与 U 盘", Icons::disc(), ReTab::Image, Some(image_ok), cx))
-            .child(self.re_tab("rt-layout", "② 磁盘与分区", Icons::database(), ReTab::Layout, Some(layout_ok), cx))
-            .child(self.re_tab("rt-settings", "③ 系统设置", Icons::gear(), ReTab::Settings, Some(settings_ok), cx));
-
+        }
+        col = col.child(self.re_step_bar(cx));
         let body: AnyElement = match self.re.tab {
-            ReTab::Image => {
-                let mut b = v_stack().gap(px(12.)).child(
-                    v_stack().gap(px(6.)).child(field_label("重装 U 盘来源")).child(div().child(self.re.usb_group.clone())),
-                );
-                if self.re.use_existing {
-                    b = b.child(self.render_existing_panel());
-                } else {
-                    b = b
-                        .child(div().text_size(px(12.)).text_color(muted).child("选择 Windows 镜像；在左侧选择用来制作重装盘的 U 盘（该 U 盘会被清空）。"))
-                        .child(self.render_image_body(cx));
-                }
-                b.into_any_element()
-            }
+            ReTab::Image => self.render_re_image_step(cx),
             ReTab::Layout => self.render_layout_tab(cx),
             ReTab::Settings => self.render_settings_tab(cx),
         };
-
-        let mut col = v_stack().gap(px(14.)).p(px(22.)).child(
-            v_stack()
-                .gap(px(4.))
-                .child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).text_color(c(pal::FG_BRIGHT)).child("一键全盘格式化重装"))
-                .child(div().text_color(muted).child("先制作带应答文件的重装 U 盘，再一键重启：自动从 U 盘引导 → 清空系统盘 → 重新分区 → 安装全新 Windows。")),
-        );
-        if !self.elevated {
-            col = col.child(self.admin_warning());
-        }
-        if let Some(b) = self.protection_banner() {
-            col = col.child(b);
-        }
-        col = col.child(warn).child(v_stack().child(strip).child(div().pt(px(14.)).child(body)));
+        col = col.child(body);
         self.scroll_wrap(col)
     }
-    /// 已有启动盘里没有所选版本时返回说明。
+
+    fn render_re_image_step(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut col = v_stack()
+            .gap(px(14.))
+            .child(
+                v_stack()
+                    .gap(px(6.))
+                    .child(field_label("怎么准备这个 U 盘？"))
+                    .child(div().child(self.re.usb_group.clone())),
+            )
+            .child(
+                v_stack()
+                    .gap(px(6.))
+                    .child(
+                        h_stack()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(c(pal::FG))
+                                    .child(if self.re.use_existing { "已有的 Windows 启动 U 盘" } else { "目标 U 盘" }),
+                            )
+                            .child(button("re-refresh", "刷新").on_click(cx.listener(|this, _, _, cx| this.refresh_disks_async(cx)))),
+                    )
+                    .child(Self::panel().p(px(6.)).gap(px(0.)).child(self.usb_list(cx))),
+            );
+        if self.re.use_existing {
+            col = col.child(self.render_existing_panel());
+        } else {
+            col = col.child(self.render_image_body(cx));
+        }
+        col.into_any_element()
+    }
+
     fn existing_edition_problem(&self) -> Option<String> {
         let e = self.re.existing.as_ref()?;
         if !e.ok || e.images.is_empty() {
@@ -535,10 +662,10 @@ impl RBoot {
         };
         let mut col = Self::panel().gap(px(10.));
         col = col.child(div().text_size(px(12.)).text_color(muted).child(
-            "不重新制作 U 盘：只在所选启动盘的根目录写入 autounattend.xml 与 rboot\\guard.cmd（几秒完成），原有安装文件保持不变。适用于用本工具、Rufus 或微软 Media Creation Tool 做好的 Windows 安装 U 盘。",
+            "不清空 U 盘：只写入自动安装设置与守卫脚本，原有 Windows 安装文件保留。",
         ));
         let Some(d) = self.selected_disk_info() else {
-            return col.child(row(false, "请在左侧选择已有的 Windows 启动 U 盘".into())).into_any_element();
+            return col.child(row(false, "请选择已有的 Windows 启动 U 盘".into())).into_any_element();
         };
         match &self.re.existing {
             None => col = col.child(row(false, "正在检测…".into())),
@@ -562,7 +689,7 @@ impl RBoot {
                     );
                 }
                 if e.has_old_unattend {
-                    col = col.child(row(false, "U 盘根目录已有 autounattend.xml，写入前会备份为 autounattend.xml.rboot-bak".into()));
+                    col = col.child(row(false, "U 盘根目录已有 autounattend.xml，写入前会备份为 autounattend.xml.rboot-bak（已有备份则递增编号，不覆盖）".into()));
                 }
                 if let Some(p) = self.existing_edition_problem() {
                     col = col.child(row(false, p));
@@ -574,82 +701,81 @@ impl RBoot {
     // ------------------------------------------------------------ 底部
 
     fn reinstall_missing(&self, cx_ref: &gpui::App) -> Option<&'static str> {
-        if self.re.use_existing {
-            if self.selected_disk_info().is_none() {
-                return Some("请在左侧选择已有的 Windows 启动 U 盘");
-            }
-            match &self.re.existing {
-                Some(e) if e.ok => {}
-                Some(_) => return Some("所选 U 盘不是可用的 Windows 安装盘"),
-                None => return Some("正在检测所选 U 盘"),
-            }
-            if self.existing_edition_problem().is_some() {
-                return Some("该启动盘中没有所选的 Windows 版本，请到“③ 系统设置”更换");
-            }
-        } else {
-            if let Some(m) = self.image_missing() {
-                return Some(m);
-            }
-            if self.selected_disk_info().is_none() {
-                return Some("请在左侧选择用来制作重装盘的 U 盘");
-            }
+        if !self.elevated {
+            return Some("管理员权限");
+        }
+        if usb::protection_error().is_some() {
+            return Some("写入已禁用（无法确认受保护磁盘）");
+        }
+        if let Some(m) = self.image_step_missing() {
+            return Some(m);
         }
         if self.re.sys_ok().is_none() {
             return Some("无法识别系统盘，不能制作重装 U 盘");
         }
         if self.layout_calc(cx_ref).is_some_and(|c| c.error.is_some()) {
-            return Some("分区方案有错误，请到“② 磁盘与分区”修正");
+            return Some("分区方案有错误，请返回“磁盘与分区”修正");
+        }
+        if self.re.user.read(cx_ref).content().trim().is_empty() {
+            return Some("填写本地账户用户名");
         }
         None
     }
 
-    pub(crate) fn render_reinstall_bottom(&self, cx: &mut Context<Self>) -> AnyElement {
-        if let Some(p) = self.render_progress_panel(cx) {
-            return p;
-        }
-        // 重装 U 盘已就绪 → 第二阶段：重启接管
-        if let Some(r) = &self.re.ready {
-            return self.render_ready_bar(r, cx);
-        }
-        let missing = self.reinstall_missing(cx);
-        let left: AnyElement = if let Some(e) = &self.form_error {
-            self.banner(Icons::cross_circled(), pal::ERROR, "无法开始", e)
+    fn render_ready_content(&self, r: &Ready, cx: &mut Context<Self>) -> AnyElement {
+        let uefi = diskinfo::is_uefi();
+        let mut col = v_stack()
+            .gap(px(18.))
+            .child(page_header("一键重装", "重装 U 盘已就绪；尚未清空任何东西。"))
+            .child(self.notice(
+                Icons::check_circled(),
+                pal::SUCCESS,
+                "重装 U 盘已就绪",
+                "现在还没有改动系统盘。点右下角“重启并清空系统盘”后才会开始；倒计时内取消不会删除任何数据。",
+                None,
+            ));
+        if r.auto_boot {
+            col = col.child(self.notice(
+                Icons::rocket(),
+                pal::ACCENT,
+                "引导方式：自动",
+                "重启后会从该 U 盘启动，WinPE 核对磁盘与令牌后清空系统盘并安装。",
+                None,
+            ));
         } else {
-            match &self.last_result {
-                Some(Err(e)) => self.banner(Icons::cross_circled(), pal::ERROR, "制作失败", e),
-                _ => match missing {
-                    Some(m) => self.banner(Icons::info_circled(), pal::INFO, "准备就绪前还差一步", m),
-                    None => {
-                        let dev = self.selected_disk_info().map(|d| format!("{} {}", d.vendor, d.product)).unwrap_or_default();
-                        if self.re.use_existing {
-                            let drive = self.re.existing.as_ref().and_then(|e| e.drive.clone()).unwrap_or_default();
-                            v_stack()
-                                .gap(px(2.))
-                                .child(div().text_size(px(12.)).text_color(c(pal::FG_MUTED)).child("第一步：向已有启动盘写入应答文件（不清除 U 盘）"))
-                                .child(div().truncate().text_color(c(pal::FG_BRIGHT)).child(format!("应答文件  →  {} ({})", dev.trim(), drive.trim_end_matches('\\'))))
-                                .into_any_element()
-                        } else {
-                            v_stack()
-                                .gap(px(2.))
-                                .child(div().text_size(px(12.)).text_color(c(pal::FG_MUTED)).child("第一步：先制作重装 U 盘（此时不会改动系统盘）"))
-                                .child(div().truncate().text_color(c(pal::FG_BRIGHT)).child(format!("{}  →  {}", self.image_summary(), dev.trim())))
-                                .into_any_element()
-                        }
-                    }
-                },
-            }
-        };
-        let label = if self.re.use_existing { "写入应答文件到所选 U 盘" } else { "制作重装 U 盘" };
-        let hero = hero_button("make-reinstall", label, Icons::lightning_bolt(), missing.is_none()).on_click(cx.listener(|this, _, window, cx| {
-            if this.reinstall_missing(cx).is_none() {
-                if this.re.use_existing {
-                    this.ask_confirm_inject(window, cx);
-                } else {
-                    this.ask_confirm_make_usb(window, cx);
-                }
-            }
-        }));
-        self.action_bar(left, hero)
+            let why = if uefi { "该 U 盘不是 FAT 或缺少 UEFI 启动文件" } else { "本机是 Legacy BIOS 模式" };
+            col = col.child(self.notice(
+                Icons::exclamation_triangle(),
+                pal::WARNING,
+                "引导方式：手动选择 U 盘",
+                &format!("{why}，无法自动设置一次性启动项。重启后在启动菜单选择“{}”（{}）；否则会回到当前系统。", r.usb_name, r.drive),
+                None,
+            ));
+        }
+        col = col.child(
+            Self::panel()
+                .gap(px(8.))
+                .child(field_label("将被清空的系统盘"))
+                .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(c(pal::FG)).child(format!("{}（含所有分区；其它硬盘不受影响）", r.sys_name)))
+                .child(field_label("重装后的布局"))
+                .child(div().text_size(px(12.)).text_color(c(pal::FG)).child(r.layout_text.clone()))
+                .child(field_label("重装 U 盘"))
+                .child(div().text_size(px(12.)).text_color(c(pal::FG)).child(format!("{}（{}）", r.usb_name, r.drive))),
+        );
+        for w in &r.warnings {
+            col = col.child(self.notice(Icons::exclamation_triangle(), pal::WARNING, "注意", w, None));
+        }
+        if !matches!(self.re.reboot, RebootPhase::Counting { .. }) {
+            col = col.child(
+                h_stack().child(button("re-ready-back", "重新设置").on_click(cx.listener(|this, _, _, cx| {
+                    this.re.ready = None;
+                    this.re.reboot = RebootPhase::Idle;
+                    this.re.ack.update(cx, |a, cx| a.set_checked(false, cx));
+                    cx.notify();
+                }))),
+            );
+        }
+        self.scroll_wrap(col)
     }
 
     fn render_ready_bar(&self, r: &Ready, cx: &mut Context<Self>) -> AnyElement {
@@ -657,66 +783,200 @@ impl RBoot {
         match &self.re.reboot {
             RebootPhase::Counting { ends, .. } => {
                 let left = ends.saturating_duration_since(Instant::now()).as_secs() + 1;
-                let banner = self.banner(
-                    Icons::update(),
-                    pal::WARNING,
-                    &format!("将在 {left} 秒后重启并开始重装"),
-                    "重启后电脑会直接从 U 盘引导并清空系统盘。尚有疑问请立即取消。",
-                );
-                let hero = hero_button("cancel-reboot", "取消重启", Icons::cross_circled(), true).on_click(cx.listener(|this, _, _, cx| this.cancel_countdown(cx)));
-                return self.action_bar(banner, hero);
+                let desc = if r.auto_boot {
+                    "重启后会自动从 U 盘引导并清空系统盘。"
+                } else {
+                    "重启后请手动选择 U 盘启动；守卫核对通过后会清空系统盘。"
+                };
+                let left = v_stack()
+                    .gap(px(2.))
+                    .child(div().text_size(px(12.)).text_color(c(pal::FG_MUTED)).child("即将重启"))
+                    .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(c(pal::FG)).child(format!("将在 {left} 秒后重启")))
+                    .child(div().text_size(px(12.)).text_color(c(pal::FG_MUTED)).child(format!("{desc}取消不会删除任何数据。")))
+                    .into_any_element();
+                let hero = hero_button("cancel-reboot", "取消重启", Icons::cross_circled(), true)
+                    .on_click(cx.listener(|this, _, _, cx| this.cancel_countdown(cx)));
+                return self.action_bar(left, hero);
             }
             RebootPhase::Failed(e) => {
-                let banner = self.banner(Icons::cross_circled(), pal::ERROR, "无法重启接管", e);
-                let hero = hero_button("retry-reboot", "重试", Icons::reload(), true).on_click(cx.listener(|this, _, _, cx| {
+                let left = self.banner(Icons::cross_circled(), pal::ERROR, "无法重启接管", e);
+                let hero = hero_button("retry-reboot", "重试重启", Icons::reload(), true).on_click(cx.listener(|this, _, _, cx| {
                     this.re.reboot = RebootPhase::Idle;
                     cx.notify();
                 }));
-                return self.action_bar(banner, hero);
+                return self.action_bar(left, hero);
             }
             RebootPhase::Idle => {}
         }
-        // 设置在制作 U 盘之后被修改：U 盘上的应答文件已过期，必须重新写入
         if self.settings_fingerprint(cx) != r.fingerprint {
-            let banner = self.banner(
+            let left = self.banner(
                 Icons::exclamation_triangle(),
                 pal::WARNING,
                 "设置已更改",
-                "U 盘上的应答文件是按旧设置生成的。请重新写入后再重启，否则会按旧设置重装。",
+                "U 盘上的应答文件已过期，请重新写入后再重启。",
             );
             let hero = hero_button("rewrite-usb", "重新写入", Icons::reload(), true).on_click(cx.listener(|this, _, _, cx| {
                 this.re.ready = None;
+                this.re.ack.update(cx, |a, cx| a.set_checked(false, cx));
                 cx.notify();
             }));
-            return self.action_bar(banner, hero);
+            return self.action_bar(left, hero);
         }
         let acked = self.re.ack.read(cx).is_checked();
-        let note = if uefi {
-            format!("重装 U 盘已就绪（{} · {}）· 点击后设置一次性 UEFI 启动项并倒计时重启", r.usb_name, r.drive)
-        } else {
-            format!("重装 U 盘已就绪（{} · {}）· 本机为 Legacy BIOS 模式，需重启后手动选择 U 盘启动", r.usb_name, r.drive)
-        };
-        let left = v_stack()
-            .gap(px(4.))
-            .child(div().text_size(px(12.)).text_color(c(pal::SUCCESS)).child(note))
+        let left = h_stack()
+            .items_start()
+            .gap(px(8.))
+            .child(div().mt(px(1.)).child(self.re.ack.clone()))
             .child(
-                h_stack()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(self.re.ack.clone())
-                    .child(div().text_size(px(12.)).text_color(c(pal::FG)).child(format!("我已备份数据，确认清空并重装「磁盘 {}」", r.sys_no))),
+                v_stack()
+                    .gap(px(2.))
+                    .child(div().text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(c(pal::FG)).child(format!("我已备份系统盘上的数据，确认重启后清空「磁盘 {}」", r.sys_no)))
+                    .child(div().text_size(px(11.)).text_color(c(pal::FG_MUTED)).child("确认后开始 20 秒倒计时；倒计时内可取消，取消不会删除任何数据。")),
             )
             .into_any_element();
-        let label = if uefi { "立即重启并全自动重装" } else { "重启电脑（手动选 U 盘）" };
-        let hero = hero_button_c("reboot-now", label, Icons::rocket(), acked, true).on_click(cx.listener(|this, _, window, cx| {
+        let hero = hero_button_c("reboot-now", "重启并清空系统盘", Icons::rocket(), acked, true).on_click(cx.listener(|this, _, window, cx| {
             if this.re.ack.read(cx).is_checked() {
                 this.ask_confirm_reboot(window, cx);
             }
         }));
+        let _ = uefi;
         self.action_bar(left, hero)
     }
 
-    // ------------------------------------------------------------ 动作
+    pub(crate) fn render_reinstall_bottom(&self, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(p) = self.render_progress_panel(cx) {
+            return p;
+        }
+        if let Some(r) = &self.re.ready {
+            return self.render_ready_bar(r, cx);
+        }
+        let status: Option<AnyElement> = if let Some(e) = &self.form_error {
+            Some(self.banner(Icons::cross_circled(), pal::ERROR, "无法开始", e))
+        } else {
+            match &self.last_result {
+                Some(Err(e)) if Self::is_cancel_error(e) => {
+                    Some(self.banner(Icons::info_circled(), pal::WARNING, "已取消", "已取消本次制作；U 盘可能处于半成品状态，请重新制作。"))
+                }
+                Some(Err(e)) => Some(self.banner(Icons::cross_circled(), pal::ERROR, "制作失败", e)),
+                _ => None,
+            }
+        };
+        let missing_line = |m: &'static str| {
+            v_stack()
+                .gap(px(2.))
+                .child(div().text_size(px(12.)).text_color(c(pal::FG_MUTED)).child("还差"))
+                .child(div().text_size(px(14.)).font_weight(FontWeight::MEDIUM).text_color(c(pal::FG)).child(m.to_string()))
+                .into_any_element()
+        };
+        let next_tab = |this: &mut RBoot, tab: ReTab, cx: &mut Context<RBoot>| {
+            this.re.tab = tab;
+            this.content_scroll.reset();
+            this.last_result = None;
+            this.form_error = None;
+            cx.notify();
+        };
+        match self.re.tab {
+            ReTab::Image => {
+                let missing = self.image_step_missing();
+                let left: AnyElement = if let Some(s) = status {
+                    s
+                } else if let Some(m) = missing {
+                    missing_line(m)
+                } else if self.re.use_existing {
+                    let drive = self.re.existing.as_ref().and_then(|e| e.drive.clone()).unwrap_or_default();
+                    let name = self.selected_disk_info().map(Self::disk_identity).unwrap_or_default();
+                    v_stack()
+                        .gap(px(2.))
+                        .child(div().text_size(px(12.)).text_color(c(pal::FG_MUTED)).child("将写入"))
+                        .child(div().truncate().text_size(px(14.)).font_weight(FontWeight::MEDIUM).text_color(c(pal::FG)).child(format!("自动安装设置 → {name}")))
+                        .child(div().text_size(px(12.)).text_color(c(pal::FG_MUTED)).child(format!("不清空 U 盘；原安装文件保留（{}）", drive.trim_end_matches('\\'))))
+                        .into_any_element()
+                } else {
+                    let name = self.selected_disk_info().map(Self::disk_identity).unwrap_or_default();
+                    v_stack()
+                        .gap(px(2.))
+                        .child(div().text_size(px(12.)).text_color(c(pal::FG_MUTED)).child("将清空"))
+                        .child(div().truncate().text_size(px(14.)).font_weight(FontWeight::MEDIUM).text_color(c(pal::FG)).child(name))
+                        .child(div().text_size(px(12.)).text_color(c(pal::FG_MUTED)).child("然后确认磁盘与分区"))
+                        .into_any_element()
+                };
+                let ok = self.image_step_ok();
+                let hero = hero_button("re-next-1", "下一步：磁盘与分区", Icons::arrow_right(), ok).on_click(cx.listener(move |this, _, _, cx| {
+                    if this.image_step_ok() {
+                        next_tab(this, ReTab::Layout, cx);
+                    }
+                }));
+                self.action_bar(left, hero)
+            }
+            ReTab::Layout => {
+                let missing = if self.re.sys_ok().is_none() {
+                    Some("无法识别系统盘")
+                } else if self.layout_calc(cx).is_some_and(|c| c.error.is_some()) {
+                    Some("修正分区方案")
+                } else {
+                    None
+                };
+                let left: AnyElement = if let Some(s) = status {
+                    s
+                } else if let Some(m) = missing {
+                    missing_line(m)
+                } else {
+                    v_stack()
+                        .gap(px(2.))
+                        .child(div().text_size(px(12.)).text_color(c(pal::FG_MUTED)).child("下一步"))
+                        .child(div().text_size(px(14.)).font_weight(FontWeight::MEDIUM).text_color(c(pal::FG)).child("系统设置：版本、账户、外观"))
+                        .child(div().text_size(px(12.)).text_color(c(pal::FG_MUTED)).child("默认值即可用"))
+                        .into_any_element()
+                };
+                let ok = self.layout_step_ok(cx);
+                let back = button("re-back-2", "上一步").on_click(cx.listener(move |this, _, _, cx| next_tab(this, ReTab::Image, cx)));
+                let hero = hero_button("re-next-2", "下一步：系统设置", Icons::arrow_right(), ok).on_click(cx.listener(move |this, _, _, cx| {
+                    if this.layout_step_ok(cx) {
+                        next_tab(this, ReTab::Settings, cx);
+                    }
+                }));
+                let wrap = h_stack().id("re-actions-2").items_center().gap(px(8.)).child(back).child(hero);
+                self.action_bar(left, wrap)
+            }
+            ReTab::Settings => {
+                let missing = self.reinstall_missing(cx);
+                let left: AnyElement = if let Some(s) = status {
+                    s
+                } else if let Some(m) = missing {
+                    missing_line(m)
+                } else if self.re.use_existing {
+                    let drive = self.re.existing.as_ref().and_then(|e| e.drive.clone()).unwrap_or_default();
+                    v_stack()
+                        .gap(px(2.))
+                        .child(div().text_size(px(12.)).text_color(c(pal::FG_MUTED)).child("将写入"))
+                        .child(div().truncate().text_size(px(14.)).font_weight(FontWeight::MEDIUM).text_color(c(pal::FG)).child(format!("自动安装设置 → {}", drive.trim_end_matches('\\'))))
+                        .child(div().text_size(px(12.)).text_color(c(pal::FG_MUTED)).child("不清空 U 盘；现在不会改动系统盘"))
+                        .into_any_element()
+                } else {
+                    let name = self.selected_disk_info().map(Self::disk_identity).unwrap_or_default();
+                    v_stack()
+                        .gap(px(2.))
+                        .child(div().text_size(px(12.)).text_color(c(pal::FG_MUTED)).child("将清空 U 盘并写入"))
+                        .child(div().truncate().text_size(px(14.)).font_weight(FontWeight::MEDIUM).text_color(c(pal::FG)).child(format!("{} ← {}", name, self.image_summary())))
+                        .child(div().text_size(px(12.)).text_color(c(pal::FG_MUTED)).child("现在不会改动系统盘；重启确认后才会清空"))
+                        .into_any_element()
+                };
+                let label = if self.re.use_existing { "写入应答文件" } else { "制作重装 U 盘" };
+                let back = button("re-back-3", "上一步").on_click(cx.listener(move |this, _, _, cx| next_tab(this, ReTab::Layout, cx)));
+                let hero = hero_button("re-make", label, Icons::lightning_bolt(), missing.is_none()).on_click(cx.listener(|this, _, window, cx| {
+                    if this.reinstall_missing(cx).is_none() {
+                        if this.re.use_existing {
+                            this.ask_confirm_inject(window, cx);
+                        } else {
+                            this.ask_confirm_make_usb(window, cx);
+                        }
+                    }
+                }));
+                let wrap = h_stack().id("re-actions-3").items_center().gap(px(8.)).child(back).child(hero);
+                self.action_bar(left, wrap)
+            }
+        }
+    }
 
     /// 由界面当前设置生成无人值守配置（系统盘信息、版本、账户、分区方案）。
     fn build_reinstall_cfg(&self, usb_disk: &crate::usb::UsbDisk, cx: &gpui::App) -> Result<UnattendConfig, String> {
@@ -732,6 +992,7 @@ impl RBoot {
         }
         let mut cfg = UnattendConfig::new(diskinfo::is_uefi(), sys.disk.number, sys.layout.disk_id.clone());
         cfg.edition = Edition::ALL[self.re.edition_idx];
+        cfg.preferred_edition_id = self.re.current_edition.clone();
         cfg.ui_language = LANGS[self.re.lang_idx].0.to_string();
         cfg.timezone = diskinfo::default_timezone();
         cfg.user_name = self.re.user.read(cx).content().trim().to_string();
@@ -760,7 +1021,7 @@ impl RBoot {
     fn build_reinstall_plan(&self, cx: &gpui::App) -> Result<Plan, String> {
         let usb_disk = self.selected_disk_info().cloned().ok_or("请先选择 U 盘")?;
         if usb_disk.size < crate::usb::MIN_DISK_BYTES {
-            return Err(format!("U 盘容量过小（{}），至少需要 8GB 左右。", human_size(usb_disk.size)));
+            return Err(format!("U 盘容量过小（{}），至少需要 8GB；Windows 11 较新镜像通常需要 16GB。", human_size(usb_disk.size)));
         }
         let cfg = self.build_reinstall_cfg(&usb_disk, cx)?;
         Ok(Plan {
@@ -799,16 +1060,16 @@ impl RBoot {
         let weak = cx.entity().downgrade();
         let has_old = self.re.existing.as_ref().is_some_and(|e| e.has_old_unattend);
         let desc = format!(
-            "目标 U 盘：{}（{}）\n将在根目录写入 autounattend.xml 与 rboot\\guard.cmd，U 盘上原有的系统安装文件保持不变{}。\n本步骤不会改动系统盘；真正的清盘重装要等你在下一步再次确认并重启。",
-            opts.disk.display_name(),
+            "目标 U 盘：{}（{}）\n将写入：autounattend.xml、rboot\\guard.cmd / halt.cmd；不清空 U 盘，原有安装文件保留{}。\n现在不会改动系统盘。",
+            Self::disk_identity(&opts.disk),
             opts.drive_root.trim_end_matches('\\'),
-            if has_old { "；已有的 autounattend.xml 会备份为 autounattend.xml.rboot-bak" } else { "" }
+            if has_old { "；已有的 autounattend.xml 会备份为 .rboot-bak" } else { "" }
         );
         let dlg = cx.new(|_| {
             DialogState::new(
                 dialog("confirm-inject")
-                    .confirm("向已有启动盘写入应答文件？", desc)
-                    .confirm_label("写入应答文件")
+                    .confirm("写入自动安装设置到已有启动盘？", desc)
+                    .confirm_label("写入设置")
                     .cancel_label("取消")
                     .destructive(false)
                     .on_confirm(move |_w, cx| {
@@ -840,16 +1101,18 @@ impl RBoot {
             }
         };
         let weak = cx.entity().downgrade();
+        let image = self.image_summary();
         let desc = format!(
-            "目标 U 盘：{}\n该 U 盘上的所有数据将被删除，并写入 Windows 安装文件与无人值守应答文件。\n本步骤不会改动系统盘；真正的清盘重装要等你在下一步再次确认并重启。",
-            plan.disk.display_name()
+            "目标：{}\n写入：{image}\n同时写入：自动安装设置与守卫脚本\n该 U 盘上的所有数据将被永久删除。\n现在不会改动系统盘；重启确认后才会清空系统盘。",
+            Self::disk_identity(&plan.disk)
         );
         let dlg = cx.new(|_| {
             DialogState::new(
                 dialog("confirm-make-usb")
-                    .confirm("制作一键重装 U 盘？", desc)
-                    .confirm_label("清除 U 盘并制作")
+                    .confirm("清空 U 盘并制作重装盘？", desc)
+                    .confirm_label("清空并制作")
                     .cancel_label("取消")
+                    .destructive(true)
                     .on_confirm(move |_w, cx| {
                         let plan = plan.clone();
                         weak.update(cx, |app, cx| {
@@ -878,17 +1141,19 @@ impl RBoot {
                 ));
             }
         }
+        let guide = if r.auto_boot { "自动从 U 盘引导" } else { "重启后需手动选择 U 盘启动" };
         let desc = format!(
-            "电脑将在 {COUNTDOWN_SECS} 秒后重启，直接从 U 盘引导，并清空「{}」上的全部分区：{parts}\n\n重装后的分区方案：{}\n\n此操作不可撤销。所有未保存的数据会丢失。\n（倒计时期间可以取消。）",
+            "目标系统盘：{}\n将删除分区：{parts}\n重启后：{guide}，进入 WinPE 核对通过后清空系统盘并安装。\n重装后的布局：{}\n确认后开始 {COUNTDOWN_SECS} 秒倒计时；倒计时内取消不会删除任何数据；取消会撤销 U 盘令牌与启动项。",
             r.sys_name, r.layout_text
         );
         let weak = cx.entity().downgrade();
         let dlg = cx.new(|_| {
             DialogState::new(
                 dialog("confirm-reboot")
-                    .confirm("立即重启并清空系统盘重装？", desc)
-                    .confirm_label("重启并重装")
+                    .confirm("重启并清空系统盘？", desc)
+                    .confirm_label("重启并清空系统盘")
                     .cancel_label("先不重启")
+                    .destructive(true)
                     .on_confirm(move |_w, cx| {
                         weak.update(cx, |app, cx| app.do_reboot(cx)).ok();
                     }),
@@ -900,47 +1165,96 @@ impl RBoot {
     }
 
     fn do_reboot(&mut self, cx: &mut Context<Self>) {
-        let Some(r) = &self.re.ready else { return };
-        let res = (|| -> Result<Option<u16>, String> {
+        let (sys_no, sys_id, preferred, usb_snapshot, ready_auto) = {
+            let Some(r) = self.re.ready.as_ref() else { return };
+            (r.sys_no, r.sys_id.clone(), r.drive.clone(), r.usb.clone(), r.auto_boot)
+        };
+        let mut slot: Option<u16> = None;
+        let mut watcher: Option<reboot::CommitWatcher> = None;
+        let mut drive_cleanup: Option<String> = None;
+        let res: Result<(), String> = (|| {
             // 再次核对系统盘身份：与制作 U 盘时记录的一致才继续
             let s = diskinfo::system_disk()?;
-            if s.disk.number != r.sys_no || !s.layout.disk_id.eq_ignore_ascii_case(&r.sys_id) {
+            if s.disk.number != sys_no || !s.layout.disk_id.eq_ignore_ascii_case(&sys_id) {
                 return Err("系统盘信息与制作重装 U 盘时不一致（磁盘号或 Disk ID 已变化），请重新制作。".into());
             }
-            let slot = if diskinfo::is_uefi() {
-                let target = reboot::target_for_drive(&r.drive).map_err(|e| format!("找不到重装 U 盘：{e}"))?;
-                Some(reboot::arm_next_boot(&target, "RBoot 一键重装 (USB)")?)
-            } else {
-                None
-            };
-            let msg = "RBoot：即将重启并从 U 盘全自动重装 Windows。如需取消请在 RBoot 中点击“取消重启”。";
-            if let Err(e) = reboot::reboot_now(msg, COUNTDOWN_SECS as u32) {
-                if let Some(sl) = slot {
-                    reboot::disarm(sl);
-                }
-                return Err(e);
+            let usb = usb_snapshot.clone().ok_or("无法确认目标 U 盘（调试预览或设备列表为空），请重新选择 U 盘后再试")?;
+            // 复核 U 盘物理身份与当前盘符；盘符变化时在它的卷里重新找 autounattend.xml + rboot\guard.cmd。
+            let usb_now = usb::verify_target(&usb, &[])?;
+            let drive = writer::find_prepared_drive(&usb_now, &preferred)?;
+            drive_cleanup = Some(drive.clone());
+            let is_uefi = diskinfo::is_uefi();
+            let auto_boot = is_uefi && ready_auto && auto_boot_ready(&drive);
+            if is_uefi && auto_boot {
+                let target = reboot::target_for_drive(&drive).map_err(|e| format!("找不到重装 U 盘：{e}"))?;
+                slot = Some(reboot::arm_next_boot(&target, "RBoot 一键重装 (USB)")?);
             }
-            Ok(slot)
+            // 关机监听器必须在发起关机前就绪；它只在 Windows 真正提交关机时写 commit.flag。
+            let token_path = Path::new(&drive).join("rboot").join(unattend::COMMIT_FLAG);
+            watcher = Some(reboot::CommitWatcher::new(&token_path)?);
+            // 只有真正开始重启倒计时时才在 U 盘写 armed；写盘/制作阶段始终是未上膛状态。
+            writer::arm_usb_for_reboot(&drive, sys_no, &sys_id)?;
+            // 上膛后再复核一次盘符仍属于同一 U 盘，尽量缩小“上膛后换盘”的窗口。
+            let usb_after = usb::verify_target(&usb, &[])?;
+            let drive_letter = drive.chars().next().ok_or("无效的 U 盘盘符")?;
+            if !usb_after.letters.iter().any(|l| drive_letter.eq_ignore_ascii_case(l)) {
+                return Err("U 盘在重启前发生了更换或盘符变化，已取消并撤销令牌。".into());
+            }
+            let msg = if auto_boot {
+                "RBoot：即将重启并从 U 盘全自动重装 Windows。如需取消请在 RBoot 中点击“取消重启”。"
+            } else {
+                "RBoot：即将重启。重启后请手动选择该 U 盘启动，守卫核对通过后清空系统盘重装。"
+            };
+            reboot::reboot_now(msg, COUNTDOWN_SECS as u32)?;
+            Ok(())
         })();
-        self.re.reboot = match res {
-            Ok(slot) => RebootPhase::Counting { ends: Instant::now() + Duration::from_secs(COUNTDOWN_SECS), slot },
-            Err(e) => RebootPhase::Failed(e),
-        };
+        match res {
+            Ok(()) => {
+                self.re.reboot = RebootPhase::Counting {
+                    ends: Instant::now() + Duration::from_secs(COUNTDOWN_SECS),
+                    slot,
+                    watcher,
+                    drive: drive_cleanup.unwrap_or(preferred),
+                };
+            }
+            Err(e) => {
+                if let Some(mut w) = watcher.take() {
+                    w.stop();
+                }
+                if let Some(sl) = slot {
+                    let _ = reboot::disarm(sl);
+                }
+                if let Some(d) = drive_cleanup {
+                    let _ = writer::disarm_usb_tokens(&d);
+                }
+                self.re.reboot = RebootPhase::Failed(e);
+            }
+        }
         cx.notify();
     }
 
     fn cancel_countdown(&mut self, cx: &mut Context<Self>) {
-        if let RebootPhase::Counting { slot, .. } = &self.re.reboot {
-            let slot = *slot;
-            let r = reboot::cancel_reboot();
-            if let Some(s) = slot {
-                reboot::disarm(s);
-            }
-            self.re.reboot = match r {
-                Ok(()) => RebootPhase::Idle,
-                Err(e) => RebootPhase::Failed(e),
-            };
-            cx.notify();
+        let (slot, drive, watcher) = match &mut self.re.reboot {
+            RebootPhase::Counting { slot, drive, watcher, .. } => (*slot, drive.clone(), watcher.take()),
+            _ => return,
+        };
+        let r = reboot::cancel_reboot();
+        if let Some(mut w) = watcher {
+            w.stop();
         }
+        let disarm_err = slot.and_then(|s| reboot::disarm(s).err());
+        let token_err = writer::disarm_usb_tokens(&drive).err();
+        let mut errors = Vec::new();
+        if let Err(e) = r {
+            errors.push(e);
+        }
+        if let Some(e) = disarm_err {
+            errors.push(e);
+        }
+        if let Some(e) = token_err {
+            errors.push(e);
+        }
+        self.re.reboot = if errors.is_empty() { RebootPhase::Idle } else { RebootPhase::Failed(errors.join("；")) };
+        cx.notify();
     }
 }

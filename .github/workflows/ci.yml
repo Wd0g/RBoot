@@ -5,6 +5,10 @@ on:
     branches: [main]
   pull_request:
 
+# 只读权限即可；checkout 不保留凭据。
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
@@ -14,14 +18,18 @@ env:
 
 jobs:
   build-test:
-    name: Build & test (Windows)
+    name: Build & test (Windows, Rust 1.89 MSRV)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@stable
+      # 固定 Rust 1.89.0：与 Cargo.toml 的 rust-version = "1.89" 一致，同时验证 MSRV。
+      # action 固定到 commit SHA（对应 1.89.0 分支），避免上游分支移动。
+      - uses: dtolnay/rust-toolchain@e7034d06f556bc56f6786eea364de027532b4da5 # 1.89.0
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2.8.2
 
       # gpui 的着色器需要 fxc.exe（随 Windows SDK 提供）；显式定位，避免 `where.exe` 多行输出导致路径错误
       - name: Locate fxc.exe

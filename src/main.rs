@@ -32,6 +32,15 @@ fn main() {
     {
         return;
     }
+    // 单实例锁：防止两个实例互相清理 BootNext、覆盖启动项或争用同一个写入令牌。
+    // 锁 Handle 必须活到进程退出，放在 main 的作用域里。
+    let _single_instance = match winutil::acquire_single_instance() {
+        Ok(h) => h,
+        Err(e) => {
+            logging::fatal_message(&e);
+            return;
+        }
+    };
     // 清理上次遗留的一次性启动项（需要管理员权限；失败静默）
     if winutil::is_elevated() {
         std::thread::spawn(|| {
@@ -50,15 +59,18 @@ fn main() {
             let opened = cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    // 使用原生标题栏（含拖动 / 最小化 / 最大化 / 关闭），
+                    // 不再自绘标题栏，也不再在窗口内重复功能列表。
                     titlebar: Some(TitlebarOptions {
-                        title: Some("RBoot - Windows 启动盘制作工具".into()),
-                        appears_transparent: true,
+                        title: Some("RBoot — Windows 装机工具".into()),
+                        appears_transparent: false,
                         ..Default::default()
                     }),
-                    window_min_size: Some(size(px(900.), px(600.))),
+                    window_min_size: Some(size(px(880.), px(600.))),
                     ..Default::default()
                 },
                 |window, cx| {
+                    window.set_window_title("RBoot — Windows 装机工具");
                     let view = cx.new(app::RBoot::new);
                     // 任务进行中（写盘 / 格式化 / 重启倒计时）禁止关闭窗口，避免写到一半被杀死留下半成品
                     let guard = view.clone();

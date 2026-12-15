@@ -18,6 +18,11 @@ type WimCloseHandle = unsafe extern "system" fn(HANDLE) -> i32;
 pub const DEFAULT_PART_BYTES: i64 = 3800 * 1024 * 1024;
 pub const FAT32_FILE_LIMIT: u64 = 0xFFFF_FFFF;
 
+/// WIMGAPI 未文档化标志：打开 ESD（solid/LZMS 压缩）或 solid WIM 时必须传入，
+/// 否则 `WIMCreateFile` 会返回 `ERROR_BAD_FORMAT`。Rufus（`WIM_UNDOCUMENTED_BULLSHIT`）、
+/// Microsoft Q&A 与 StackOverflow 的实测均使用该值；常规 WIM 传此标志同样可用。
+const WIM_FLAG_OPEN_ESD: u32 = 0x2000_0000;
+
 /// 单文件上限；仅开发自测时可用 RBOOT_TEST_FILE_LIMIT（字节）调低，以便用小文件演练拆分流程。
 pub fn file_limit() -> u64 {
     #[cfg(debug_assertions)]
@@ -54,13 +59,19 @@ pub fn split(src: &Path, dest_swm: &Path, part_bytes: i64) -> Result<()> {
             let close: WimCloseHandle = std::mem::transmute(get(b"WIMCloseHandle\0")?);
 
             let mut disposition = 0u32;
-            // WIM_GENERIC_READ, WIM_OPEN_EXISTING(3), flags 0, WIM_COMPRESS_NONE(0)
-            let h = create(wide(&src.to_string_lossy()).as_ptr(), GENERIC_READ, 3, 0, 0, &mut disposition);
+            // WIM_GENERIC_READ, WIM_OPEN_EXISTING(3), 打开 ESD/solid 所需标志, WIM_COMPRESS_NONE(0)
+            let h = create(wide(&src.to_string_lossy()).as_ptr(), GENERIC_READ, 3, WIM_FLAG_OPEN_ESD, 0, &mut disposition);
             if h.is_null() {
                 return Err(last_error("无法打开 install.wim"));
             }
             let tmp = std::env::temp_dir();
-            set_tmp(h, wide(&tmp.to_string_lossy()).as_ptr());
+            let _ = std::fs::create_dir_all(&tmp);
+            let tmp_w = wide(&tmp.to_string_lossy());
+            if set_tmp(h, tmp_w.as_ptr()) == 0 {
+                let e = last_error(&format!("设置 WIM 临时目录（{}）失败", tmp.display()));
+                close(h);
+                return Err(e);
+            }
             let mut size = part_bytes;
             let ok = split_file(h, wide(&dest_swm.to_string_lossy()).as_ptr(), &mut size, 0);
             let err = if ok == 0 { Some(last_error("拆分 install.wim 失败")) } else { None };
@@ -127,7 +138,8 @@ pub fn list_images(path: &Path) -> Result<Vec<ImageInfo>> {
             let get_info: GetInfo = std::mem::transmute(get(b"WIMGetImageInformation\0")?);
             let close: WimCloseHandle = std::mem::transmute(get(b"WIMCloseHandle\0")?);
             let mut disp = 0u32;
-            let h = create(wide(&path.to_string_lossy()).as_ptr(), GENERIC_READ, 3, 0, 0, &mut disp);
+            // 传入未文档化标志以支持 ESD / solid WIM（否则会 ERROR_BAD_FORMAT，版本列表/预检失效）。
+            let h = create(wide(&path.to_string_lossy()).as_ptr(), GENERIC_READ, 3, WIM_FLAG_OPEN_ESD, 0, &mut disp);
             if h.is_null() {
                 return Err(last_error("无法打开安装映像"));
             }
@@ -140,7 +152,13 @@ pub fn list_images(path: &Path) -> Result<Vec<ImageInfo>> {
                 let units = std::slice::from_raw_parts(buf as *const u16, (size / 2) as usize);
                 let text = String::from_utf16_lossy(units);
                 windows_sys::Win32::Foundation::LocalFree(buf);
-                Ok(parse_image_xml(text.trim_start_matches('\u{feff}')))
+                let images = parse_image_xml(text.trim_start_matches('\u{feff}'));
+                if images.is_empty() {
+                    // 空列表按失败处理：让调用方回退到通用密钥，而不是误报“镜像中不包含所选版本（可用版本：）”。
+                    Err("未能从安装映像的元数据中解析出版本列表".into())
+                } else {
+                    Ok(images)
+                }
             };
             close(h);
             result

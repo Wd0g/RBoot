@@ -1,8 +1,9 @@
 [package]
 name = "rboot"
-version = "0.1.3"
+version = "0.1.4"
 edition = "2024"
-rust-version = "1.88"
+# 与锁定依赖要求一致：Windows 依赖图中的 uuid 1.29.3 / smol_str 0.3.7 需要 Rust 1.89。
+rust-version = "1.89"
 description = "RBoot - 轻量级单文件 Windows 启动盘制作工具"
 license = "MIT OR Apache-2.0"
 
@@ -54,4 +55,6 @@ opt-level = "s"
 lto = "fat"
 codegen-units = 1
 strip = true
+# 保留 unwind：worker 线程的 panic 由 src/app.rs 的 catch_unwind 捕获并转为任务失败，
+# 崩溃钩子（src/logging.rs）也据此区分主线程 / worker 线程。不要改成 "abort"。
 panic = "unwind"

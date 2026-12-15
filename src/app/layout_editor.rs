@@ -1,6 +1,6 @@
 //! 一键重装 · “磁盘与分区”标签：当前硬盘概览 + 重装后分区方案编辑器。
 //!
-//! 方案 = [EFI + MSR | 系统保留] + C: 系统分区 + 任意多个新分区（每个：卷标 / 盘符 / 大小或“占满剩余”）。
+//! 方案 = [EFI + MSR | 系统保留] + C: 系统分区 + 数据分区（每个：卷标 / 盘符 / 大小或“占满剩余”）+ Recovery 1GB。
 
 use gpui::{
     AnyElement, App, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement, Styled, div,
@@ -111,10 +111,21 @@ impl RBoot {
         let total = s.disk.size / (1024 * 1024);
         let overhead = unattend::overhead_mb(diskinfo::is_uefi());
         if self.re.size_mode == SizeMode::Full {
-            return Some(LayoutCalc { total, overhead, system: None, rows: Vec::new(), free: 0, error: None });
+            let sys = total.saturating_sub(overhead + unattend::RECOVERY_MB + unattend::TAIL_MARGIN_MB);
+            let error = if sys < unattend::MIN_SYSTEM_MB {
+                Some(format!("磁盘容量不足：系统分区至少需要 {} GB（已为恢复分区保留 1 GB）", unattend::MIN_SYSTEM_MB / 1024))
+            } else {
+                None
+            };
+            return Some(LayoutCalc { total, overhead, system: None, rows: Vec::new(), free: 0, error });
         }
         let system = (self.re.sys_gb as u64) * 1024;
-        let avail = total.saturating_sub(overhead.saturating_add(system).saturating_add(unattend::TAIL_MARGIN_MB));
+        let avail = total.saturating_sub(
+            overhead
+                .saturating_add(system)
+                .saturating_add(unattend::RECOVERY_MB)
+                .saturating_add(unattend::TAIL_MARGIN_MB),
+        );
         let inputs: Vec<RowInput> = self
             .re
             .rows
@@ -145,7 +156,7 @@ impl RBoot {
 
     pub(super) fn layout_text(&self, cx: &App) -> String {
         let Some(calc) = self.layout_calc(cx) else { return String::new() };
-        let Some(sys) = calc.system else { return "系统分区 C: 占满整块磁盘".into() };
+        let Some(sys) = calc.system else { return "系统分区 C: 占满剩余空间（另保留 1 GB 恢复分区）".into() };
         let mut s = format!("C: {} GB", sys / 1024);
         for (r, o) in self.re.rows.iter().zip(calc.rows.iter()) {
             s.push_str(&format!("；{}: {} GB", r.letter, o.size_mb / 1024));
@@ -153,6 +164,7 @@ impl RBoot {
         if calc.free >= 1024 {
             s.push_str(&format!("；未分配 {} GB", calc.free / 1024));
         }
+        s.push_str(&format!("；恢复分区 {} GB", unattend::RECOVERY_MB / 1024));
         s
     }
 
@@ -270,14 +282,8 @@ impl RBoot {
                     .map(|p| {
                         let color = if p.letter.is_some() && p.letter == sys_letter {
                             pal::ACCENT
-                        } else if p.kind.contains("EFI") {
-                            0x8c6bc8
-                        } else if p.kind.contains("保留") {
-                            0x5a5a5a
-                        } else if p.kind.contains("恢复") {
-                            0xcc6633
                         } else {
-                            0x2d7d46
+                            kind_color(&p.kind)
                         };
                         (p.length, color)
                     })
@@ -305,12 +311,17 @@ impl RBoot {
                             .child(chip(if s.layout.style == diskinfo::PartStyle::Gpt { "GPT" } else { "MBR" }, pal::FG_BRIGHT, 0x4d4d4d))
                             .child(div().text_size(px(12.)).text_color(muted).child(format!("磁盘 {}", s.disk.number))),
                     )
-                    .child(div().text_size(px(11.)).text_color(c(pal::FG_DISABLED)).child(format!("Disk ID {}（写入应答文件并在重装前由 WinPE 守卫再次核对）", s.layout.disk_id)))
+                    .child(div().text_size(px(12.)).text_color(c(pal::FG_MUTED)).child(format!("Disk ID {}", s.layout.disk_id)))
                     .child(partition_bar_h(&bars, s.disk.size, 14.))
                     .child(legend)
                     .into_any_element()
             }
-            Some(Err(e)) => self.banner(Icons::exclamation_triangle(), pal::WARNING, "无法识别系统盘", e),
+            Some(Err(_)) => self.banner(
+                Icons::lock_closed(),
+                pal::DANGER,
+                "无法确认系统盘，写入已禁用",
+                "请以管理员身份运行，或点击“刷新”重试；仍失败时查看日志。",
+            ),
             None => div().text_color(muted).child("正在读取系统盘信息…").into_any_element(),
         };
         let hide_current = cfg!(debug_assertions) && std::env::var_os("RBOOT_HIDE_CURRENT").is_some();
@@ -319,7 +330,7 @@ impl RBoot {
             Self::panel()
                 .border_l_2()
                 .border_color(c(pal::ERROR))
-                .child(section_label("当前硬盘（将被全部清除）"))
+                .child(section_label("将被清空的硬盘"))
                 .child(current),
         );
         }
@@ -327,8 +338,8 @@ impl RBoot {
         // —— 新分区方案 ——
         let Some(calc) = self.layout_calc(cx) else { return col.into_any_element() };
         let uefi = diskinfo::is_uefi();
-        let total_gb = calc.total.saturating_sub(calc.overhead + unattend::TAIL_MARGIN_MB) as f32 / 1024.0;
-        let mut editor = Self::panel().gap(px(12.)).border_l_2().border_color(c(pal::ACCENT)).child(section_label("重装后的分区方案"));
+        let total_gb = calc.total.saturating_sub(calc.overhead + unattend::RECOVERY_MB + unattend::TAIL_MARGIN_MB) as f32 / 1024.0;
+        let mut editor = Self::panel().gap(px(12.)).border_l_2().border_color(c(pal::ACCENT)).child(section_label("重装后的布局"));
         editor = editor.child(
             h_stack()
                 .items_end()
@@ -356,9 +367,12 @@ impl RBoot {
                             .items_center()
                             .rounded(px(3.))
                             .cursor_pointer()
-                            .bg(c(0x3a3d41))
+                            .bg(c(pal::SURFACE))
+                            .border_1()
+                            .border_color(c(pal::BORDER))
                             .text_size(px(12.))
-                            .hover(|s| s.bg(c(0x45494e)))
+                            .text_color(c(pal::FG))
+                            .hover(|s| s.bg(c(pal::HOVER)))
                             .child(label.to_string())
                             .on_click(cx.listener(move |this, _, _, cx| this.set_sys_gb(gb, cx)))
                     };
@@ -422,7 +436,11 @@ impl RBoot {
                 .child(div().w(px(10.)).h(px(10.)).flex_none().rounded(px(2.)).bg(c(pal::ACCENT)))
                 .child(div().w(px(150.)).flex_none().text_color(c(pal::FG)).child("Windows（系统）"))
                 .child(div().w(px(84.)).flex_none().child(chip("C:", pal::FG_BRIGHT, pal::ACCENT)))
-                .child(div().flex_1().text_color(c(pal::FG)).child(format!("{} GB（由上方滑块设置）", self.re.sys_gb as u64)))
+                .child(div().flex_1().text_color(c(pal::FG)).child(if self.re.size_mode == SizeMode::Full {
+                    "占满剩余空间（扣除 Recovery 1 GB 与 64 MB 尾余量）".to_string()
+                } else {
+                    format!("{} GB（由上方滑块设置）", self.re.sys_gb as u64)
+                }))
                 .child(div().w(px(28.)).flex_none()),
         );
 
@@ -436,8 +454,8 @@ impl RBoot {
                     .flex()
                     .items_center()
                     .px(px(10.))
-                    .bg(c(0x2f3a2f))
-                    .rounded(px(2.))
+                    .bg(c(pal::SUCCESS_TINT))
+                    .rounded(px(4.))
                     .text_color(c(pal::SUCCESS))
                     .child(format!("占满剩余 · {} GB", out.size_mb / 1024))
                     .into_any_element()
@@ -462,9 +480,11 @@ impl RBoot {
                         .rounded(px(3.))
                         .cursor_pointer()
                         .text_size(px(12.))
-                        .bg(if on { c(pal::SELECTED_ACTIVE) } else { c(0x3a3d41) })
+                        .bg(if on { c(pal::SELECTED_ACTIVE) } else { c(pal::SURFACE) })
+                        .border_1()
+                        .border_color(if on { c(pal::ACCENT) } else { c(pal::BORDER) })
                         .text_color(c(if on { pal::FG_BRIGHT } else { pal::FG }))
-                        .hover(|s| s.bg(c(0x45494e)))
+                        .hover(|s| s.bg(c(pal::HOVER)))
                         .child("占满剩余")
                         .on_click(cx.listener(move |this, _, _, cx| this.toggle_fill(id, cx))),
                 );
@@ -492,7 +512,7 @@ impl RBoot {
                                     .justify_center()
                                     .rounded(px(3.))
                                     .cursor_pointer()
-                                    .hover(|s| s.bg(c(0x5a1d1d)))
+                                    .hover(|s| s.bg(c(pal::DANGER_TINT)))
                                     .child(icon(Icons::cross_2(), 13., pal::FG_MUTED))
                                     .on_click(cx.listener(move |this, _, _, cx| this.remove_row(id, cx))),
                             ),
@@ -528,15 +548,18 @@ impl RBoot {
         let mut parts: Vec<(u64, u32)> = Vec::new();
         let mut legend: Vec<(u32, String)> = Vec::new();
         if uefi {
-            parts.push((unattend::EFI_MB * mb, 0x8c6bc8));
-            parts.push((unattend::MSR_MB * mb, 0x5a5a5a));
-            legend.push((0x8c6bc8, format!("EFI {} MB", unattend::EFI_MB)));
-            legend.push((0x5a5a5a, format!("MSR {} MB", unattend::MSR_MB)));
+            parts.push((unattend::EFI_MB * mb, 0x6B4FA8));
+            parts.push((unattend::MSR_MB * mb, 0x7C8591));
+            legend.push((0x6B4FA8, format!("EFI {} MB", unattend::EFI_MB)));
+            legend.push((0x7C8591, format!("MSR {} MB", unattend::MSR_MB)));
         } else {
-            parts.push((unattend::RESERVED_MB * mb, 0x5a5a5a));
-            legend.push((0x5a5a5a, format!("系统保留 {} MB", unattend::RESERVED_MB)));
+            parts.push((unattend::RESERVED_MB * mb, 0x7C8591));
+            legend.push((0x7C8591, format!("系统保留 {} MB", unattend::RESERVED_MB)));
         }
-        let sys_mb = calc.system.unwrap_or(calc.total.saturating_sub(calc.overhead + unattend::TAIL_MARGIN_MB));
+        let sys_mb = calc.system.unwrap_or(
+            calc.total
+                .saturating_sub(calc.overhead + unattend::RECOVERY_MB + unattend::TAIL_MARGIN_MB),
+        );
         parts.push((sys_mb.saturating_mul(mb), pal::ACCENT));
         legend.push((pal::ACCENT, format!("C: 系统 {} GB", sys_mb / 1024)));
         for (i, (r, o)) in self.re.rows.iter().zip(calc.rows.iter()).enumerate() {
@@ -547,8 +570,10 @@ impl RBoot {
             parts.push((o.size_mb.saturating_mul(mb), color));
             legend.push((color, format!("{}: {} GB", r.letter, o.size_mb / 1024)));
         }
+        parts.push((unattend::RECOVERY_MB.saturating_mul(mb), 0xB5651D));
+        legend.push((0xB5651D, format!("恢复分区 {} GB", unattend::RECOVERY_MB / 1024)));
         if calc.system.is_some() && calc.free >= 1024 {
-            legend.push((0x333333, format!("未分配 {} GB", calc.free / 1024)));
+            legend.push((0xD9DEE5, format!("未分配 {} GB", calc.free / 1024)));
         }
         let legend_row = h_stack().flex_wrap().gap_x(px(16.)).gap_y(px(4.)).children(legend.into_iter().map(|(color, text)| {
             h_stack()
@@ -562,7 +587,7 @@ impl RBoot {
 }
 
 /// 新分区的配色循环。
-pub(super) const PART_COLORS: [u32; 6] = [0x2d7d46, 0xb5892e, 0x3794ff, 0xc586c0, 0x4ec9b0, 0xce9178];
+pub(super) const PART_COLORS: [u32; 6] = [0x1F8A5B, 0xB5892E, 0x2F6FB0, 0xA45BA0, 0x2E8B8B, 0xB86B3A];
 
 #[cfg(test)]
 mod tests {
