@@ -78,7 +78,7 @@
 ## 下载与发布
 
 - 在 [Releases](https://github.com/Wd0g/RBoot/releases) 下载 `rboot.exe`（单文件，静态 CRT，约 10 MB），对照 `SHA256SUMS.txt` 校验；或下载 `RBoot-vX.Y.Z-windows-x64.zip`（内含 `rboot.exe`、`README.md`、`REINSTALL_GUIDE.md`、`LICENSE-MIT`、`LICENSE-APACHE`、`THIRD_PARTY_NOTICES.md`）。双击运行，会自动请求管理员权限。
-- 推送形如 `v0.1.4` 的标签（格式 `vX.Y.Z`）会触发 GitHub Actions（`.github/workflows/release.yml`）：校验 tag 与 `Cargo.toml` / `Cargo.lock` / `assets/rboot.rc` 版本一致 → `cargo test --locked` → `cargo build --release --locked` → 校验产物版本资源 / x64 / 静态 CRT → 打包并断言 zip 内容 → 创建 Release。`ci.yml` 在 push 到 `main` 或 PR 时用 Rust 1.89（MSRV）运行单元测试与 release 构建；`workflow_dispatch` 只产出构建 artifact，不发布。
+- 推送形如 `v0.1.4` 的标签（格式 `vX.Y.Z`）会触发 GitHub Actions（`.github/workflows/release.yml`）：校验 tag 与 `Cargo.toml` / `Cargo.lock` / `assets/rboot.rc` 版本一致 → `cargo test --locked` → `cargo build --release --locked` → 校验产物版本资源 / x64 / 静态 CRT → 打包并断言 zip 内容 → 创建 Release。`ci.yml` 在 push 到 `main` 或 PR 时用 Rust 1.100.1（当前 MSRV 1.100；锁定依赖 gpui 1.32 需要）运行单元测试与 release 构建；`workflow_dispatch` 只产出构建 artifact，不发布。
 - **实机重装前请阅读 [docs/REINSTALL_GUIDE.md](docs/REINSTALL_GUIDE.md)**（发布 zip 内也包含同一份指南）。
 - 可执行文件未做代码签名，首次运行时 SmartScreen 可能提示，属正常现象；请先核对 SHA-256，Release 正文也注明了未签名提示。
 

@@ -14,7 +14,8 @@
 |---|---|
 | `cargo test --locked`（默认测试） | **67 passed / 0 failed / 11 ignored** |
 | `cargo build --release --locked` | **成功**；无项目代码警告（仅第三方 proc-macro-error2 future-incompat 提示） |
-| 最终 release 产物（统一界面重构后） | 11,005,952 字节；SHA-256 `967FA9FD58979E434BF9E96698DD27423E1244473AA4731E7E0BAEEB8818D971`；0.1.4.0 / x64 / 静态 CRT / `asInvoker` / 图标 32×32 / 未签名 |
+| 本机 release 产物（统一界面重构后，Rust 1.100.1） | 11,005,952 字节；SHA-256 `967FA9FD58979E434BF9E96698DD27423E1244473AA4731E7E0BAEEB8818D971`；0.1.4.0 / x64 / 静态 CRT / `asInvoker` / 图标 32×32 / 未签名 |
+| **GitHub Release v0.1.4（CI 构建并已发布）** | **已发布**：https://github.com/Wd0g/RBoot/releases/tag/v0.1.4 ；CI/Release 均为 success。资产：`rboot.exe` 11,009,024 字节 / SHA-256 `cc012a96c6de9f98537244d5a38f33948254a6cf55afecccd904f005e440b6e8`；`RBoot-v0.1.4-windows-x64.zip` 4,452,773 字节 / SHA-256 `37cfcad78f8a81997ca1a8aad8c44cf6a1dd0951c7be1d337c5a240b0a6d4f2b` |
 | 守卫 + 令牌 mock 仿真 | **52 项断言全部通过**（14 个场景：UEFI/Legacy、错误 ID/USB/固件/令牌、缺失/空 guard、token_check、halt） |
 | XML / 生成器 | 14 项 unattend 单测 + 3 项写盘产物测试通过；XML 良构；根 XSD 无 error；Path 解码 ≤259；CommandLine ≤1024 |
 | GUI 冒烟 | 新界面（原生标题栏 1522×1106 @150% DPI）：非管理员与管理员两种状态下的启动盘 / 一键重装 / 下载 ISO / 磁盘工具均验证；保护/管理员阻断、ISO 选择、重装三步向导与 Ready、磁盘选择与内置盘确认、帮助弹层、下载进度/暂停/继续/取消/完成均已截图验证（第 8 节；第 7 节为重构前功能验证记录） |
@@ -241,6 +242,16 @@ cargo build --release --locked
 - `cargo test --locked --no-fail-fast`：**67 passed / 0 failed / 11 ignored**；`cargo check` 项目代码零警告（仅第三方 future-incompat 提示）。
 - `cargo build --release --locked`：成功；**11,005,952 字节**；SHA-256 `967FA9FD58979E434BF9E96698DD27423E1244473AA4731E7E0BAEEB8818D971`。
 - 日志：`target/test-artifacts/ui-redesign/cargo-test.log`、`cargo-release.log`；截图同目录。
+
+### 8.3.1 CI / CD 修复与发布结果（2026-12-15）
+
+- **首次 CI 失败原因**：CI/Release 仍固定 Rust 1.89.0，而锁定的 `gpui-util-gpui-unofficial 1.32.0` 使用 `slice::as_array`（Rust 1.93 稳定），随后 `gpui-macros-gpui-unofficial 1.32.0` 使用 `str::trim_prefix`（Rust 1.100 稳定）。用 Rust 1.93.0 实跑 `cargo check --locked` 复现第二个错误，确认最低工具链为 Rust 1.100。
+- **修复**：`Cargo.toml` 的 `rust-version` 提升为 `1.100`；CI 与 Release 固定 Rust **1.100.1**（`dtolnay/rust-toolchain@be52e43a62bf64eb2a436df752ae83cd2f34e88b`）；README / REQUIREMENTS / FIX_REPORT 同步 MSRV 与说明；Release 说明补充“下载 ISO / UI 重构”。
+- **验证**：
+  - 本机 Rust 1.100.1：`cargo test --locked` 67 passed / 0 failed / 11 ignored；`cargo check --locked` 成功。
+  - CI run `49532521331`（`f042516`）：**success**。
+  - Release run `49533693361`（tag `v0.1.4`）：build / package / publish 全部 **success**；Release 已发布（非 draft / 非 prerelease）。
+  - Release 资产与本机产物因构建环境差异字节略有不同，**以 Release 的 `SHA256SUMS.txt` 为准**：`rboot.exe` 11,009,024 字节 `cc012a96…b6e8`；zip 4,452,773 字节 `37cfcad7…4f2b`。
 
 ### 8.4 UI 验证（debug 构建，原生标题栏 1522×1106 @150% DPI）
 

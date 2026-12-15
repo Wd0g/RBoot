@@ -25,7 +25,8 @@
 **完整构建/测试（用户在 2026-12-15 启用 MSVC + SDK + fxc 后实跑，详见 [TEST_REPORT.md](TEST_REPORT.md)）**：
 
 - **`cargo test --locked`**：**67 passed / 0 failed / 11 ignored**；首次编译发现并修复 `src/app/format_page.rs` 一个 `Option<Result<...>>` 类型错误；新增 ISO 列表扫描与下载暂停/取消循环单测。
-- **`cargo build --release --locked`**：成功；最终产物 `target/release/rboot.exe` = **11,005,952 字节**，SHA-256 `967FA9FD58979E434BF9E96698DD27423E1244473AA4731E7E0BAEEB8818D971`；版本 0.1.4.0、x64、静态 CRT、`asInvoker`、图标 32×32、未签名。
+- **`cargo build --release --locked`**：成功；本机构建产物 `target/release/rboot.exe` = **11,005,952 字节**，SHA-256 `967FA9FD58979E434BF9E96698DD27423E1244473AA4731E7E0BAEEB8818D971`；版本 0.1.4.0、x64、静态 CRT、`asInvoker`、图标 32×32、未签名。
+- **CI/CD 修复与 GitHub Release v0.1.4**：首次 CI 因 Rust 1.89 无法编译 gpui-util 1.32（`slice::as_array`，1.93 稳定）及 gpui-macros 1.32（`str::trim_prefix`，1.100 稳定）失败；将 MSRV 提升为 1.100、CI/Release 固定 Rust 1.100.1（action SHA `be52e43…`）。CI run `49532521331` 与 Release run `49533693361` 均为 **success**。[v0.1.4](https://github.com/Wd0g/RBoot/releases/tag/v0.1.4) 已发布：`rboot.exe` 11,009,024 字节 / SHA-256 `cc012a96c6de9f98537244d5a38f33948254a6cf55afecccd904f005e440b6e8`，zip 4,452,773 字节 / SHA-256 `37cfcad78f8a81997ca1a8aad8c44cf6a1dd0951c7be1d337c5a240b0a6d4f2b`；与本机构建字节略有差异，以 Release 的 `SHA256SUMS.txt` 为准。
 - **守卫/令牌 mock 仿真**：当前 `guard.cmd`/`halt.cmd`/launcher/token_check，14 场景 **52 项断言全过**（UEFI/Legacy 通过、错误 ID/USB/固件、缺 armed/commit、改名失败、空/缺 guard、halt 等待等）。
 - **GUI 冒烟**：统一界面重构后（原生标题栏 1522×1106 @150% DPI）：非管理员/管理员两种状态四页、保护阻断、ISO 选择、重装三步向导/Ready、磁盘工具与确认框、帮助弹层、下载运行/暂停/继续/取消/完成均已验证（截图见 `target/test-artifacts/ui-redesign/`）；未确认真实写盘/格式化/重启，倒计时未点击。
 - **管理员级测试（提权后通过 `scripts/run-admin-tests.ps1`）**：`writer::e2e_vhd` MBR/GPT + unattend、`e2e_inject`、`formatter::fmt_vhd` NTFS/FAT32/exFAT、`reboot::live_readonly`、`diskinfo::live_diskinfo`、`live_guard_files`、`usb::live_enumerate` **全部通过**；16GB VHD 测试后已解除并删除，无物理盘/NVRAM 写入。
